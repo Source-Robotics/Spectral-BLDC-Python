@@ -83,8 +83,9 @@ loop or while another thread receives from the same bus. They are tested offline
 |---|---|
 | `get_parameter`, `get_parameters`, `set_parameter` | read one parameter or many; write one and read it back (`True` taken, `False` clamped or refused) |
 | `read_identity`, `read_telemetry`, `errors`, `read_position`, `features`, `loop_rate` | what the drive is; temperature, voltage, current and the flags in one snapshot; the error flags; the encoder position; parameter 79 in words; the control loop rate |
+| `calibrate_motor` | calibrates the motor over CAN and follows it to the end; **the motor spins** (firmware 111) |
 | `hold` | holds the shaft in position mode where it is, sending the command again so a watchdog stays fed |
-| `wait_for_state` | follows a run on the drive (encoder table, anti-cogging, capture) until it ends |
+| `wait_for_state` | follows a run on the drive (encoder table, anti-cogging, offset check, capture) until it ends |
 | `read_buffer` | reads the capture, histogram, anti-cogging and encoder-table buffers, asking again for lost frames |
 | `capture`, `start_capture`, `wait_capture`, `read_capture`, `unwrap16` | records three signals on the drive and reads them back |
 | `play_events`, `stream_samples` | plays queued notes on one drive or several, topping the queue up; streams samples such as speech. With `hold=True` (the default) the drive holds its position while it plays |
@@ -96,14 +97,51 @@ loop or while another thread receives from the same bus. They are tested offline
 
 | Product | Firmware | Library | Repository |
 |---|---|---|---|
-| Spectral Micro BLDC controller | 110 | 1.22 or newer (1.21 works; it reads 90-93 by number) | [Spectral-Micro-BLDC-controller](https://github.com/Source-Robotics/Spectral-Micro-BLDC-controller) |
-| STEPFOC stepper controller | 110 | 1.22 or newer (1.21 works; it reads 90-93 by number) | [STEPFOC-stepper-controller](https://github.com/Source-Robotics/STEPFOC-stepper-controller) |
+| Spectral Micro BLDC controller | 111 | 1.23 or newer (1.22 works; it has no names for 94-101) | [Spectral-Micro-BLDC-controller](https://github.com/Source-Robotics/Spectral-Micro-BLDC-controller) |
+| STEPFOC stepper controller | 111 | 1.23 or newer (1.22 works; it has no names for 94-101) | [STEPFOC-stepper-controller](https://github.com/Source-Robotics/STEPFOC-stepper-controller) |
 | SSG-48 adaptive electric gripper | Spectral Micro firmware | as for Spectral Micro | [SSG-48-adaptive-electric-gripper](https://github.com/Source-Robotics/SSG-48-adaptive-electric-gripper) |
 | MSG compliant AI stepper gripper | STEPFOC firmware | as for STEPFOC | [MSG-compliant-AI-stepper-gripper](https://github.com/Source-Robotics/MSG-compliant-AI-stepper-gripper) |
 
 Older firmware: the compatibility pages of the
 [Spectral Micro](https://docs.source-robotics.com/Spectral-BLDC-docs/latest/appendix/compatibility/) and
 [STEPFOC](https://docs.source-robotics.com/STEPFOC-docs/latest/appendix/compatibility/) manuals.
+
+## Firmware 111
+
+Firmware 111 calibrates the motor over CAN and adds four settings for robots and other machines. The library has names
+for them from 1.23.
+
+**Calibrate over CAN.** It does what `#Cal` does over UART, including the save. **The motor spins several turns both
+ways for about two minutes: keep the shaft free, and never run it on an assembled robot or gripper.**
+
+```python
+result = helpers.calibrate_motor(Motor1, on_change=lambda t, s: print(f"{t:.0f} s: {Motor1.CALIBRATE_STATES[s]}"))
+print(result.message)
+```
+
+The drive starts only when it is idle, has no error other than "not calibrated" and is not in gripper mode; otherwise
+`result.message` says what is in the way. Ctrl+C stops the motor. After a calibration that failed or was stopped,
+nothing is saved: restart the drive to go back to the saved one.
+
+**The new settings.** All four are 0 (off) until you set them.
+
+| Parameter | What it does | Kept by `Send_Save_config()` |
+|---|---|---|
+| `PARAM_SETPOINT_FORWARD_MS` (94) | smoother motion between position commands: in position and PD modes the drive keeps moving at the speed you sent, for at most this many ms (up to 100). Use about 1.5 times your sending period: 6 if you send every 4 ms. The speed has to match the motion | no, set it after every start |
+| `PARAM_COGGING_PD_TORQUE` (95) | 1: anti-cogging works in PD and torque modes too. It needs an anti-cogging set, which a calibration makes | yes |
+| `PARAM_OVERCURRENT_MA` (96) | the drive stops with an error when the motor current stays above this for 2.5 ms (up to 3200 mA). Set it above the current limit. **The motor then no longer holds:** do not use it on a joint that would fall | no, set it after every start |
+| `PARAM_SPEED_CAP` (101) | a speed limit for torque and PD modes, in ticks/s, at least 2000. It uses the velocity gains, and a motor can pass it for a moment: it is not a safety function | yes |
+
+A drive does not answer a write, so it refuses a value silently. `helpers.set_parameter` reads the value back and
+returns `False` when that happened.
+
+**Also new:**
+
+- The electrical offset, `PARAM_THETA_OFFSET` (61), can be written: at most 30 degrees electrical from the saved offset
+  and from the one in use. `Send_Save_config()` keeps it.
+- `PARAM_OFFSET_CHECK` (98) checks that offset: 1 measures, 2 also corrects it, 0 stops. **The motor spins here too.**
+  `PARAM_OFFSET_FOUND` (99) and `PARAM_OFFSET_LEFT` (100) give the result in 0.1 degrees electrical.
+- A gripper's `gripper_calibrated` reads 0 from the start of a gripper calibration until it has ended well.
 
 ## Firmware 110
 
@@ -148,6 +186,7 @@ In [examples](https://github.com/Source-Robotics/Spectral-BLDC-Python/tree/main/
 | `parameters_and_status.py` | identity, telemetry, what is in force (parameter 79) and every parameter; reads only (firmware 109) |
 | `capture.py` | a step response recorded on the drive, saved as CSV; **moves the motor** 1000 ticks (`--step 0` does not move it) (firmware 109) |
 | `calibration_features.py` | the encoder table and anti-cogging: what is in force and the results; with `--run` **the motor turns** for about a minute and the drive saves the results (firmware 109) |
+| `calibrate_motor.py` | calibrates the motor over CAN; with `--run` **the motor spins** for about two minutes and the drive saves the result (firmware 111) |
 | `watchdog.py` | the watchdog actions and fallback, set, read back and put back; with `--trip` **the drive holds, then acts** when the script goes silent (firmware 109) |
 | `sound.py` | a tone, a chord, a ringtone and a WAV file through the motor; **the motor is energised and holds its position** while it plays (firmware 109) |
 | `Advanced/Bilateral teleop 2DOF` | bilateral teleoperation with two motors, also over UDP with a Raspberry Pi |

@@ -1,4 +1,4 @@
-"""Blocking request-and-answer helpers for the STEPFOC and Spectral Micro drives (firmware 109).
+"""Blocking request-and-answer helpers for the STEPFOC and Spectral Micro drives (firmware 109 and later).
 
 SpectralCAN sends one frame per call, and an answer is only decoded when you pass it to UnpackData, so reading a
 value means writing a receive loop. These functions are that loop: each sends a request, receives until the drive's
@@ -36,13 +36,16 @@ TICKS_PER_TURN = 16384
 LOOP_RATES = {1: 6250, 2: 5000}  # control loop rate in Hz by product id (1 STEPFOC, 2 Spectral Micro)
 
 # Parameters a write starts or stops something with; reading them gives a state, not the value written
-ACTION_PARAMETERS = frozenset({SpectralCAN.PARAM_CAPTURE_TRIGGER, SpectralCAN.PARAM_COGCAL, SpectralCAN.PARAM_ENCAL})
+ACTION_PARAMETERS = frozenset({SpectralCAN.PARAM_CAPTURE_TRIGGER, SpectralCAN.PARAM_COGCAL, SpectralCAN.PARAM_ENCAL,
+                               SpectralCAN.PARAM_CALIBRATE, SpectralCAN.PARAM_OFFSET_CHECK})
 
 # The states of a run that mean "still going", by the parameter that reports them
 BUSY_STATES = {
     SpectralCAN.PARAM_ENCAL: (1, 2),             # turning forward, turning backward
     SpectralCAN.PARAM_COGCAL: (1, 2, 7),         # turning forward, backward, measuring the encoder table first
     SpectralCAN.PARAM_CAPTURE_STATE: (1, 2),     # armed, recording
+    SpectralCAN.PARAM_CALIBRATE: (1, 2, 3, 4),   # the motor, the encoder table, the offset check, the anti-cogging
+    SpectralCAN.PARAM_OFFSET_CHECK: (1,),        # running
 }
 
 _HOLD_PERIOD = 0.2  # seconds between position-hold frames while sound plays
@@ -165,12 +168,14 @@ def set_parameter(motor, number, value, check=True, timeout=0.3, others=()):
     know the number), and None with check=False. What the drive holds is in motor.parameters[number].
 
     The parameters that start something (ACTION_PARAMETERS: the capture trigger 28, the anti-cogging run 43, the
-    encoder table 52) read back a state, not the value written: they are written and not checked; follow them with
-    wait_for_state() or wait_capture(). The float parameters (the gains and limits, motor.FLOAT_PARAMETERS) travel
-    as their bit pattern; firmware 109 builds from 572a4ad (STEPFOC) / acaed1a (Spectral) accept them, older ones
-    refuse them (False): set them there with their own commands (Send_Position_Gains, Send_Limits, ...).
+    encoder table 52, the calibration 97, the offset check 98) read back a state, not the value written: they are
+    written and not checked; follow them with wait_for_state() or wait_capture(), and use calibrate_motor() for 97.
+    The electrical offset (61) reads back as 0 to 360 degrees: -5 degrees counts as taken when 355 comes back.
+    The float parameters (the gains and limits, motor.FLOAT_PARAMETERS) travel as their bit pattern; firmware 109 builds
+    from 572a4ad (STEPFOC) / acaed1a (Spectral) accept them, older ones refuse them (False): set them there with their
+    own commands (Send_Position_Gains, Send_Limits, ...).
 
-    A written value is in RAM until motor.Send_Save_config().
+    A written value is in RAM until motor.Send_Save_config(); some, such as 94 and 96, are never saved.
     """
     if number in motor.FLOAT_PARAMETERS:
         want = struct.unpack('>f', struct.pack('>f', float(value)))[0]       # as the drive will hold it
@@ -189,6 +194,8 @@ def set_parameter(motor, number, value, check=True, timeout=0.3, others=()):
     got = get_parameter(motor, number, timeout=timeout, others=others)
     if got is None:
         return None
+    if number == motor.PARAM_THETA_OFFSET:                                   # an angle: -50 reads back as 3550
+        return (got - int(value)) % 3600 == 0
     return got == int(value)
 
 
@@ -298,9 +305,11 @@ def wait_for_state(motor, param, busy_states=None, timeout=120.0, poll=0.4, on_c
     """Follow a run on the drive until its state parameter leaves `busy_states`; return that state.
 
     For the encoder table (param motor.PARAM_ENCAL, 52), the anti-cogging identification or a combined run
-    (motor.PARAM_COGCAL, 43) and the capture (motor.PARAM_CAPTURE_STATE, 31) `busy_states` has a default
-    (BUSY_STATES); map the result with motor.ENCAL_STATES, motor.COGCAL_STATES or motor.CAPTURE_STATES. The state
-    is asked every `poll` seconds; on_change(seconds, state) is called whenever it changes.
+    (motor.PARAM_COGCAL, 43), the capture (motor.PARAM_CAPTURE_STATE, 31), the calibration (motor.PARAM_CALIBRATE, 97)
+    and the offset check (motor.PARAM_OFFSET_CHECK, 98) `busy_states` has a default (BUSY_STATES); map the result with
+    motor.ENCAL_STATES, motor.COGCAL_STATES, motor.CAPTURE_STATES, motor.CALIBRATE_STATES or
+    motor.OFFSET_CHECK_STATES. The state is asked every `poll` seconds; on_change(seconds, state) is called whenever it
+    changes. A start the drive refused leaves the state of the run before, which this takes for the end of a new one.
 
     While the drive saves to its EEPROM it may not answer for a moment: that is waited out for up to `silent_limit`
     seconds. When `timeout` (or that silence) runs out, the last state seen is returned (still busy, or None if
@@ -331,6 +340,171 @@ def wait_for_state(motor, param, busy_states=None, timeout=120.0, poll=0.4, on_c
         if state not in busy_states:
             break
     return state
+
+
+# --- the calibration ----------------------------------------------------------------------------------------------
+
+class CalibrationResult(NamedTuple):
+    """How a calibration ended. It counts as true only when the calibration finished: `if calibrate_motor(motor):`."""
+    ok: bool                    # it ran to its end
+    saved: bool                 # and the drive saved it
+    calibrated: Optional[bool]  # the drive is calibrated now, with this calibration or another; None if it did not say
+    state: Optional[int]        # what parameter 97 reads (motor.CALIBRATE_STATES); None if the drive did not say
+    message: str                # what happened, in words
+
+    def __bool__(self):
+        return self.ok
+
+
+_CALIBRATION_ERRORS = {'temperature_error': 'temperature', 'encoder_error': 'encoder', 'vbus_error': 'supply voltage',
+                       'driver_error': 'driver', 'velocity_error': 'velocity', 'current_error': 'current',
+                       'estop_error': 'E-stop', 'watchdog_error': 'watchdog'}
+
+
+def _ask_twice(ask):
+    """ask(), and once more if the drive did not answer."""
+    answer = ask()
+    return ask() if answer is None else answer
+
+
+def _why_not_calibrate(motor, state):
+    """Why a calibration cannot start now, or None. `state`: what parameter 97 reads, None if nothing came back."""
+    if state is None:
+        if motor.unknown_parameter == motor.PARAM_CALIBRATE:
+            return 'the drive does not know this command: it needs firmware 111'
+        return 'no answer from the drive'
+    running = _ask_twice(lambda: features(motor))
+    flags = _ask_twice(lambda: errors(motor))
+    gripper = get_parameter(motor, motor.PARAM_GRIPPER_MODE)
+    if running is None or flags is None or gripper is None:
+        return 'no answer from the drive'
+    if state in BUSY_STATES[motor.PARAM_CALIBRATE] or any(
+            running[motor.FEATURES[bit]] for bit in (20, 21, 22, 23, 26)):
+        return 'a calibration, or a part of one, is running already'
+    if gripper:
+        return 'gripper mode is on, and the motor would drive the jaws into their stops'
+    if flags['wrong_product']:
+        return "the firmware is the other product's"
+    latched = [name for flag, name in _CALIBRATION_ERRORS.items() if flags[flag]]
+    if latched:
+        return f"the drive is in error ({', '.join(latched)}): remove the cause, then motor.Send_Clear_Error()"
+    return None
+
+
+def _stop_calibration(motor, seconds=3.0):
+    """Stop it; return the state that leaves, or the last one seen if the drive does not confirm within `seconds`."""
+    end = time.perf_counter() + seconds
+    state = None
+    while True:
+        motor.Send_Parameter(motor.PARAM_CALIBRATE, 0)
+        drain(motor, 0.2)
+        now_reads = get_parameter(motor, motor.PARAM_CALIBRATE, retries=0)
+        if now_reads is not None:
+            state = now_reads
+            if state not in BUSY_STATES[motor.PARAM_CALIBRATE]:
+                return state
+        if time.perf_counter() >= end:
+            return state
+
+
+def calibrate_motor(motor, only=False, on_change=None, timeout=300.0, poll=0.4, silent_limit=15.0):
+    """Calibrate the motor over CAN, as #Cal does, and follow it to its end (firmware 111). Returns a CalibrationResult.
+
+    THE MOTOR SPINS several turns both ways, for about two minutes. The shaft must be free: never on an
+    assembled robot or gripper. (A gripper's own calibration is motor.Send_gripper_calibrate().)
+
+        result = helpers.calibrate_motor(motor, on_change=lambda t, s: print(f"{t:.0f} s: {motor.CALIBRATE_STATES[s]}"))
+        print(result.message)
+
+    The drive calibrates, measures the encoder table, checks its electrical offset, identifies the anti-cogging and
+    saves everything. With only=True it does what #Calonly does: the calibration alone, not saved
+    (motor.Send_Save_config() keeps it).
+
+    It starts only when the drive is idle, has no error other than "not calibrated", and gripper mode is off. This
+    function does not put the drive in idle or clear its errors: a motor that holds something must not let go because
+    of a wrong node id. Do both before if you mean to (motor.Send_Idle(), motor.Send_Clear_Error()). When it did not
+    start, result.message says why.
+
+    on_change(seconds, state) is called when the state changes (motor.CALIBRATE_STATES). The state is asked every `poll`
+    seconds; a drive that saves may not answer for a moment, and silent_limit is how long that is waited out. Ctrl+C,
+    an exception in on_change, `timeout` seconds and that silence all stop the calibration. Do not command the drive
+    meanwhile: that ends it too.
+
+    After a calibration that failed or was stopped nothing is saved, and a restart brings the last saved calibration
+    back. Until then the drive may or may not be calibrated, depending on how far it got: see result.calibrated. At the
+    end the motor may be holding; motor.Send_Idle() lets go.
+    """
+    param, busy = motor.PARAM_CALIBRATE, BUSY_STATES[motor.PARAM_CALIBRATE]
+    before = get_parameter(motor, param)
+    why = _why_not_calibrate(motor, before)
+    if why is not None:
+        calibrated = None if before is None else _calibrated(motor)
+        return CalibrationResult(False, False, calibrated, before, f'Not started: {why}.')
+
+    seen = []
+
+    def changed(seconds, state):
+        if not seen and state == before:
+            return                             # still the run before: this one was refused
+        seen.append(state)
+        if on_change is not None:
+            on_change(seconds, state)
+
+    gave_up = False
+    try:
+        motor.Send_Parameter(param, motor.CALIBRATE_ONLY if only else motor.CALIBRATE_ALL)
+        state = wait_for_state(motor, param, timeout=timeout, poll=poll, on_change=changed, silent_limit=silent_limit)
+        if state is None or state in busy:
+            gave_up = True
+            state = _stop_calibration(motor)
+    except BaseException:                      # Ctrl+C too: the motor must not go on spinning without its program
+        _stop_calibration(motor)
+        raise
+    return _calibration_result(motor, state, before, started=bool(seen), gave_up=gave_up)
+
+
+def _calibrated(motor):
+    """Whether the drive says it is calibrated; None if it does not answer."""
+    flags = _ask_twice(lambda: errors(motor))
+    return None if flags is None else flags['calibrated']
+
+
+def _calibration_result(motor, state, before, started, gave_up):
+    names = motor.CALIBRATE_STATES
+    if state is None or state in BUSY_STATES[motor.PARAM_CALIBRATE]:
+        return CalibrationResult(False, False, None, state, 'The drive stopped answering, or did not stop when told to: '
+                                                            'the motor may still be turning. Switch the power off.')
+    calibrated = _calibrated(motor)
+    if not started and state == before:
+        why = 'Not started: the drive was not idle, or the command did not reach it.'
+        if state in (11, 12, 13):              # these are found at once, so the same one again looks like no start
+            why = f'Not started, or failed at once as the last time ({names[state]}). Is the drive idle?'
+        return CalibrationResult(False, False, calibrated, state, why)
+    if state in (5, 6):
+        return CalibrationResult(True, state == 5, calibrated, state, f'The calibration is {names[state]}.')
+    if state == 0:
+        text = 'The drive restarted during the calibration'
+    else:
+        text = f'The calibration was not finished: {names.get(state, state)}'
+        detail = {20: (motor.PARAM_ENCAL, motor.ENCAL_STATES), 21: (motor.PARAM_OFFSET_CHECK, motor.OFFSET_CHECK_STATES),
+                  22: (motor.PARAM_COGCAL, motor.COGCAL_STATES)}.get(state)
+        if detail is not None:
+            number, words = detail
+            value = get_parameter(motor, number)
+            if value is not None:
+                text += f' ({words.get(value, value)})'
+        if gave_up:
+            text += '; it took too long, or the drive did not answer'
+    if state == 0:
+        after = 'nothing new was saved'
+    elif calibrated is None:
+        after = 'nothing was saved'
+    elif calibrated:
+        after = 'nothing was saved, and the drive uses the new calibration until it restarts'
+    else:
+        after = 'nothing was saved, and the drive is not calibrated until it restarts (the saved calibration is then ' \
+                'back) or is calibrated again'
+    return CalibrationResult(False, False, calibrated, state, f'{text}. {after[0].upper()}{after[1:]}.')
 
 
 # --- buffers and the capture --------------------------------------------------------------------------------------

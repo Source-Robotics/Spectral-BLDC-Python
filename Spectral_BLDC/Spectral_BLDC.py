@@ -169,7 +169,9 @@ class SpectralCAN:
     # and identifies again; 5 also saves.
     PARAM_ZERO_TRIM1 = 59            # the trim of current-sense zero 1, counts (saved; added at every start)
     PARAM_ZERO_TRIM2 = 60
-    PARAM_THETA_OFFSET = 61          # read-only, the electrical offset, 0.1 deg electrical
+    PARAM_THETA_OFFSET = 61          # the electrical offset, 0.1 deg electrical. Written over CAN since firmware 111, in
+                                     # RAM until a save: -3600 to 3600, reads back as 0 to 3600. Refused during a
+                                     # calibration, and more than 300 (30 deg) from the saved offset or the one in use
     PARAM_TRIM_H1_BEFORE = 62        # read-only, the 1st harmonic before the last trim, 0.1 mA
     PARAM_TRIM_H1_AFTER = 63         # read-only, and after it
     PARAM_COMM_DELAY_US = 64         # commutation delay compensation, us (0 = off, RAM; default STEPFOC 166, Spectral Micro 234)
@@ -193,8 +195,11 @@ class SpectralCAN:
                 6: 'anti-cogging saved', 7: 'current-sense zero trim', 8: 'switching zero in use',
                 9: 'delay compensation', 10: 'speed PLL', 11: 'fast reading (STEPFOC)', 12: 'fast PWM (STEPFOC)',
                 13: 'fast sin/cos', 14: 'input filter', 15: 'integral deadband',
+                18: 'setpoint runs on between commands', 19: 'anti-cogging in PD and torque modes',
                 20: 'calibration running', 21: 'encoder table running', 22: 'anti-cogging running',
-                23: 'runs after the calibration pending', 24: 'sound playing'}  # bits 16-17: parameter 56
+                23: 'runs after the calibration pending', 24: 'sound playing', 25: 'overcurrent error armed',
+                26: 'offset check running', 27: 'speed limit in torque and PD modes'}
+    # bits 16-17 of FEATURES are parameter 56; 18, 19 and 25-27 are firmware 111's
     # Sound through the motor (firmware batch 22; Spectral_BLDC.music makes the events and samples). It plays while
     # the drive holds or moves (position, velocity, current or PD mode); idle or an error stops it.
     SEND_SOUND_ID = 44               # [op][channel][a u16][b u16][c u16]: see the Send_Sound_* functions
@@ -218,7 +223,45 @@ class SpectralCAN:
     PARAM_THERMISTOR = 91            # 1: the thermistor measurement is on
     PARAM_GRIPPER_MODE = 92          # 1: gripper mode, in force at once; written only while the drive is idle
     PARAM_GRIPPER_STROKE = 93        # read-only: the gripper's stroke between positions 0 and 255, ticks;
-                                     # 0 = not calibrated since power-up
+                                     # 0 = not calibrated since power-up, and (from 111) while a calibration runs
+    # Firmware 111. 94, 95, 96 and 101 are 0 (off) until set. 94 and 96 are NOT saved: set them after every start; 95 and
+    # 101 are saved by Save config. A 110 drive does not know these numbers (get_parameter gives None).
+    PARAM_SETPOINT_FORWARD_MS = 94   # 0-100 ms. Position and PD modes: between two position commands the setpoint runs on
+                                     # at the speed sent with them, for at most this long. About 1.5 x the period they
+                                     # are sent at: 6 for every 4 ms. The speed has to match the motion
+    PARAM_COGGING_PD_TORQUE = 95     # 1: the anti-cogging current in PD and torque modes too; it does nothing without an
+                                     # anti-cogging set, which a calibration makes
+    PARAM_OVERCURRENT_MA = 96        # 0-3200 mA: the drive stops with a current error when the motor current stays above
+                                     # this for 2.5 ms; the motor then no longer holds. Set it above the current limit
+    PARAM_CALIBRATE = 97             # write CALIBRATE_ALL or CALIBRATE_ONLY: THE MOTOR SPINS several turns, the shaft must
+                                     # be free, never on an assembled robot or gripper. Only in idle, with no error but
+                                     # "not calibrated" and gripper mode off; 0 stops it. Read: CALIBRATE_STATES. A start
+                                     # the drive refuses leaves the last run's state there: helpers.calibrate_motor
+    CALIBRATE_ALL = 1001             # as #Cal: the calibration, encoder table, offset check and anti-cogging, then a save
+    CALIBRATE_ONLY = 1002            # as #Calonly: the calibration alone, not saved
+    CALIBRATE_STATES = {0: 'none since power-up', 1: 'calibrating the motor', 2: 'measuring the encoder table',
+                        3: 'checking the electrical offset', 4: 'identifying the anti-cogging', 5: 'done and saved',
+                        6: 'done, not saved', 10: 'stopped', 11: "failed: the pole pairs are not a stepper's",
+                        12: 'failed: the encoder does not see its magnet',
+                        13: 'failed: the supply voltage is outside its limits',
+                        14: 'failed: the resistance is not set (STEPFOC) or could not be measured (Spectral Micro)',
+                        15: 'failed: the inductance is not set (STEPFOC) or could not be measured (Spectral Micro)',
+                        16: 'failed: the motor did not turn as it should (its wiring, or the shaft is not free)',
+                        20: 'failed: the encoder table', 21: 'failed: the offset check',
+                        22: 'failed: the anti-cogging', 23: 'failed: another command took the drive'}
+    PARAM_OFFSET_CHECK = 98          # the check of the electrical offset, alone. Write 1: measure, 2: and correct it (RAM),
+                                     # 0: stop. THE MOTOR SPINS, the shaft must be free; refused in gripper mode, as 97.
+                                     # Read: OFFSET_CHECK_STATES
+    OFFSET_CHECK_STATES = {0: 'idle', 1: 'running', 3: 'done', 4: 'aborted: another command came first',
+                           5: 'failed: error or not calibrated',
+                           6: 'failed: the motor did not reach its speed, or gave too little back-EMF',
+                           7: 'rejected: implausible, or the corrections did not help (the offset is as before)'}
+    PARAM_OFFSET_FOUND = 99          # read-only, the offset error the last check started from, 0.1 deg electrical;
+                                     # positive: parameter 61 has to go down by it
+    PARAM_OFFSET_LEFT = 100          # read-only, the offset error measured last: what is left after the correction
+    PARAM_SPEED_CAP = 101            # the speed limit of torque and PD modes, ticks/s: 0 (off) or 2000 to 2000000. Beyond
+                                     # it the drive takes the push away and brakes, with the gains KPV and KIV. A motor can
+                                     # pass it for a moment: a help, not a safety function
     SOUND_QUEUE_FREE = 31            # events the drive's queue holds
     SOUND_BUFFER = 1023              # samples the drive's buffer holds
     # The encoder table on the drive (firmware 2026-11 batch 9): one shaft turn each way open loop, a 128-entry
@@ -233,7 +276,8 @@ class SpectralCAN:
     PARAM_ENCAL_OFFSET = 57          # read-only, how far the last run moved the electrical offset, 0.1 deg electrical
     ENCAL_STATES = {0: 'idle', 1: 'turning forward', 2: 'turning backward', 3: 'done', 4: 'aborted',
                     5: 'failed: error or not calibrated', 6: 'failed: the rotor did not follow',
-                    7: 'rejected: implausible'}
+                    7: 'rejected: implausible',
+                    8: 'failed: the offset check after it (the table is in use)'}   # 8: in #Cal, firmware 111
     AFTER_CAL = {0: 'nothing', 1: 'anti-cogging', 2: 'encoder table and anti-cogging'}
     # Parameters whose 4 value bytes are an IEEE-754 float (the bit pattern), not an int32
     FLOAT_PARAMETERS = {8, 9, 10, 11, 12, 13, 14, 15, 16, 20}
@@ -272,7 +316,11 @@ class SpectralCAN:
                        86: 'board ID', 87: 'calibration ID',
                        88: 'sense sample point, TIM2 (Spectral)', 89: 'sense sample seen, TIM2 (Spectral)',
                        90: 'reset the integrators on every setpoint (0/1)', 91: 'thermistor measurement (0/1)',
-                       92: 'gripper mode (0/1, only while idle)', 93: 'gripper stroke, ticks (0 = not calibrated)'}
+                       92: 'gripper mode (0/1, only while idle)', 93: 'gripper stroke, ticks (0 = not calibrated)',
+                       94: 'setpoint runs on between commands, ms', 95: 'anti-cogging in PD and torque modes (0/1)',
+                       96: 'overcurrent error mA', 97: 'calibration over CAN', 98: 'offset check',
+                       99: 'offset error found, 0.1 deg el', 100: 'offset error left, 0.1 deg el',
+                       101: 'speed limit in torque and PD modes ticks/s'}
     # The gripper reply's object-detection value (Gripper_mode in both firmwares)
     GRIPPER_OBJECT_DETECTION = {0: 'moving, or no contact', 1: 'stopped against an object, negative current (closing)',
                                 2: 'stopped against an object, positive current (opening)', 3: 'at position'}
@@ -958,8 +1006,8 @@ class SpectralCAN:
     # Radi
     def Send_Brake_Coast(self, brake):
         # Idle-mode phase behaviour: True = brake (phases shorted), False = coast (Hi-Z).
-        # Runtime only: no firmware stores brake_coast in EEPROM (Send_Save_config does NOT persist it),
-        # so it returns to the firmware default at every power-up -- resend it after each boot.
+        # Kept by Send_Save_config() from firmware 110 on. Older firmware does not store it: it returns to the
+        # firmware default at every power-up, so resend it after each boot.
         bit = self.SETTINGS_BIT_BRAKE_COAST
         self.Send_Settings(bit, bit if brake else 0)
 

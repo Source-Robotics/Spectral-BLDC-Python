@@ -1,4 +1,4 @@
-"""Offline tests of Spectral_BLDC.helpers against a fake drive that answers as firmware 109 does.
+"""Offline tests of Spectral_BLDC.helpers against a fake drive that answers as firmware 109 does (Fake111: as 111).
 
 Run from the repository root:  python -m unittest discover -s tests -v
 No CAN adapter is needed. The fake builds its answers with the firmware's byte layouts (constants.h), keeps a sound
@@ -24,8 +24,8 @@ from Spectral_BLDC import helpers  # noqa: E402
 from Spectral_BLDC.Spectral_BLDC import CanMessage  # noqa: E402
 
 S = Spectral.SpectralCAN
-READ_ONLY = {23, 31, 32, 33, 36, 39, 40, 41, 42, 45, 47, 48, 54, 55, 57, 61, 62, 63, 66, 67, 68, 69, 70, 79, 80, 83,
-             84, 85, 86, 87, 89, 93}
+READ_ONLY = {23, 31, 32, 33, 36, 39, 40, 41, 42, 45, 47, 48, 54, 55, 57, 62, 63, 66, 67, 68, 69, 70, 79, 80, 83, 84, 85,
+             86, 87, 89, 93, 99, 100}
 
 
 class FakeDrive:
@@ -189,6 +189,69 @@ class FakeDrive:
         return [] if self.silent else out
 
 
+class Fake111(FakeDrive):
+    """A drive with firmware 111: its settings, and a calibration over CAN that takes one step per reading of 97."""
+
+    RUN = (1, 1, 2, 2, 3, 4, 4, 5)        # what 97 reads, one after the other, in a run that ends well
+
+    def __init__(self, node, product=1):
+        super().__init__(node, product)
+        self.params.update({43: 0, 52: 0, 61: 247, 92: 0, 94: 0, 95: 0, 96: 0, 97: 0, 98: 0, 99: 0, 100: 0, 101: 0})
+        self.params[79] = 1
+        self.saved_offset = 247
+        self.calibrated = True
+        self.idle = True
+        self.error_byte = 0               # the first error byte: 1 E-stop, 2 current, 4 velocity, 8 driver, 16 Vbus, ...
+        self.run = list(self.RUN)         # a state, or 'silent': no answer to that reading
+        self.running = None               # what is left of the run
+        self.deaf_to_stop = False
+
+    def stop(self):
+        stage, self.running = self.params[97], None
+        if stage == 1:
+            self.calibrated = False       # the old calibration is gone, the new one not there yet
+        self.params[97] = 22 if stage == 4 else 10
+        if stage == 4:
+            self.params[43] = 4
+
+    def set(self, number, value):
+        self.sent_params.append((number, value))
+        if number == 61:
+            def apart(a, b):
+                d = abs(a - b) % 3600
+                return min(d, 3600 - d)
+            if abs(value) <= 3600 and apart(value, self.saved_offset) <= 300 and apart(value, self.params[61]) <= 300:
+                self.params[61] = value % 3600
+        elif number == 97:
+            if value == 0:
+                if self.running and not self.deaf_to_stop:
+                    self.stop()
+            elif value in (1001, 1002) and self.idle and not self.running and not self.error_byte and not self.params[92]:
+                self.running = [1, 1, 6] if value == 1002 else list(self.run)
+                self.params[97] = 1
+        elif number in (94, 95, 96, 101):
+            low, high = {94: (0, 100), 95: (0, 1), 96: (0, 3200), 101: (2000, 2000000)}[number]
+            if low <= value <= high or value == 0:
+                self.params[number] = value
+        else:
+            super().set(number, value)
+
+    def handle(self, cmd, data, remote, now):
+        if cmd == S.SEND_GET_PARAMETER_ID and data == bytes([97]) and self.running:
+            step = self.running.pop(0) if len(self.running) > 1 else self.running[0]
+            if step == 'silent':
+                return []
+            self.params[97] = step
+            if step not in (1, 2, 3, 4):
+                self.running = None
+                if 11 <= step <= 16:
+                    self.calibrated = False
+        elif cmd == S.SEND_RESPOND_STATE_OF_ERRORS_ID and remote and not self.silent:
+            any_error = bool(self.error_byte) or not self.calibrated
+            return [self.frame(cmd, [self.error_byte | any_error << 7, self.calibrated << 7])]
+        return super().handle(cmd, data, remote, now)
+
+
 class FakeBus(Spectral.CanCommunication):
     """CanCommunication without hardware: the frames go to FakeDrive objects, their answers come back."""
 
@@ -330,6 +393,172 @@ class State(unittest.TestCase):
         self.assertEqual(helpers.wait_for_state(motor, S.PARAM_COGCAL, poll=0.01, timeout=5, silent_limit=0.1), None)
         with self.assertRaises(ValueError):
             helpers.wait_for_state(motor, S.PARAM_TOOL_ID)
+
+
+class Firmware111(unittest.TestCase):
+    def test_names(self):
+        for number in range(94, 102):
+            self.assertIn(number, S.PARAMETER_NAMES)
+        self.assertEqual((S.PARAM_SETPOINT_FORWARD_MS, S.PARAM_COGGING_PD_TORQUE, S.PARAM_OVERCURRENT_MA,
+                          S.PARAM_CALIBRATE, S.PARAM_OFFSET_CHECK, S.PARAM_OFFSET_FOUND, S.PARAM_OFFSET_LEFT,
+                          S.PARAM_SPEED_CAP), tuple(range(94, 102)))
+        self.assertEqual(list(S.FEATURES), sorted(S.FEATURES))
+        self.assertIn(8, S.ENCAL_STATES)
+
+    def test_features(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        drive.params[79] = 1 | 1 << 18 | 1 << 27
+        self.assertEqual([name for name, on in helpers.features(motor).items() if on],
+                         ['calibrated', 'setpoint runs on between commands', 'speed limit in torque and PD modes'])
+
+    def test_settings(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        self.assertTrue(helpers.set_parameter(motor, S.PARAM_SETPOINT_FORWARD_MS, 6))
+        self.assertFalse(helpers.set_parameter(motor, S.PARAM_SETPOINT_FORWARD_MS, 101))
+        self.assertTrue(helpers.set_parameter(motor, S.PARAM_SPEED_CAP, 2000))
+        self.assertFalse(helpers.set_parameter(motor, S.PARAM_SPEED_CAP, 1999))
+        self.assertTrue(helpers.set_parameter(motor, S.PARAM_SPEED_CAP, 0))
+        self.assertIsNone(helpers.set_parameter(motor, S.PARAM_OFFSET_CHECK, 1))                # actions: not read back
+        drive.idle = False
+        self.assertIsNone(helpers.set_parameter(motor, S.PARAM_CALIBRATE, S.CALIBRATE_ALL))
+
+    def test_electrical_offset(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        self.assertTrue(helpers.set_parameter(motor, S.PARAM_THETA_OFFSET, 300))
+        self.assertFalse(helpers.set_parameter(motor, S.PARAM_THETA_OFFSET, 600))               # over 30 deg away
+        self.assertTrue(helpers.set_parameter(motor, S.PARAM_THETA_OFFSET, 10))
+        self.assertTrue(helpers.set_parameter(motor, S.PARAM_THETA_OFFSET, -50))                # reads back as 3550
+        self.assertEqual(motor.parameters[61], 3550)
+
+
+class Calibration(unittest.TestCase):
+    def run_it(self, drive, motor, **kw):
+        self.seen = []
+        kw.setdefault('on_change', lambda t, s: self.seen.append(s))
+        return helpers.calibrate_motor(motor, poll=0.005, **kw)
+
+    def starts(self, drive):
+        return [v for n, v in drive.sent_params if n == 97 and v]
+
+    def test_to_the_end(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        r = self.run_it(drive, motor)
+        self.assertEqual((r.ok, r.saved, r.calibrated, r.state), (True, True, True, 5))
+        self.assertTrue(r)
+        self.assertEqual(r.message, 'The calibration is done and saved.')
+        self.assertEqual(self.seen, [1, 2, 3, 4, 5])
+        self.assertEqual(drive.sent_params, [(97, 1001)])                  # nothing else was written
+        others = {cmd for _, cmd, _, _ in bus.sent} - {S.SEND_PARAMETER_ID, S.SEND_GET_PARAMETER_ID,
+                                                       S.SEND_RESPOND_STATE_OF_ERRORS_ID}
+        self.assertEqual(others, set())                                    # no Idle, no Clear error, no motion
+
+    def test_again_after_a_good_one(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        drive.params[97] = 5
+        r = self.run_it(drive, motor)
+        self.assertTrue(r.ok and r.saved)
+        self.assertEqual(self.seen, [1, 2, 3, 4, 5])
+
+    def test_only(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        r = self.run_it(drive, motor, only=True)
+        self.assertEqual((r.ok, r.saved, r.state), (True, False, 6))
+        self.assertEqual(self.starts(drive), [1002])
+
+    def test_not_calibrated_before(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        drive.calibrated = False                                           # this error does not stop a calibration
+        self.assertTrue(self.run_it(drive, motor).ok)
+
+    def test_refused_and_the_last_run_was_good(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        drive.params[97], drive.idle = 5, False                            # it holds; 97 still says "done and saved"
+        r = self.run_it(drive, motor)
+        self.assertEqual((r.ok, r.saved, r.calibrated), (False, False, True))
+        self.assertFalse(r)
+        self.assertIn('not idle', r.message)
+        self.assertEqual(self.seen, [])
+
+    def test_not_even_asked(self):
+        cases = {'gripper mode': lambda d: d.params.update({92: 1}),
+                 'E-stop': lambda d: setattr(d, 'error_byte', 1),
+                 'running already': lambda d: d.params.update({79: 1 << 26}),
+                 'firmware 111': lambda d: d.params.pop(97),
+                 'no answer': lambda d: setattr(d, 'silent', True)}
+        for words, prepare in cases.items():
+            with self.subTest(words):
+                bus, (drive,), (motor,) = setup(Fake111(0))
+                prepare(drive)
+                r = self.run_it(drive, motor)
+                self.assertFalse(r.ok)
+                self.assertIn(words, r.message)
+                self.assertEqual(self.starts(drive), [])
+
+    def test_failed(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        drive.run = [1, 1, 16]
+        r = self.run_it(drive, motor)
+        self.assertEqual((r.ok, r.calibrated, r.state), (False, False, 16))
+        self.assertIn('shaft is not free', r.message)
+        self.assertIn('not calibrated until it restarts', r.message)
+        drive.run, drive.params[98] = [1, 2, 3, 21], 6                     # and a later part: calibrated, not saved
+        drive.calibrated = True
+        r = self.run_it(drive, motor)
+        self.assertEqual((r.ok, r.saved, r.calibrated, r.state), (False, False, True, 21))
+        self.assertIn('did not reach its speed', r.message)                # parameter 98 says why
+        self.assertIn('new calibration until it restarts', r.message)
+
+    def test_the_same_failure_at_once(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        drive.params[97], drive.run = 11, [11]
+        self.assertIn('failed at once', self.run_it(drive, motor).message)
+
+    def test_silent_while_it_saves(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        drive.run = [1, 2, 3, 4, 'silent', 'silent', 'silent', 5]
+        self.assertTrue(self.run_it(drive, motor).saved)
+
+    def test_restarted(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        drive.run = [1, 2, 0]
+        r = self.run_it(drive, motor)
+        self.assertFalse(r.ok)
+        self.assertIn('restarted', r.message)
+
+    def test_timeout_stops_it(self):
+        for stage, state, calibrated in ((1, 10, False), (2, 10, True), (3, 10, True), (4, 22, True)):
+            with self.subTest(stage=stage):
+                bus, (drive,), (motor,) = setup(Fake111(0))
+                drive.run = [stage]
+                r = self.run_it(drive, motor, timeout=0.1)
+                self.assertEqual((r.ok, r.saved, r.state, r.calibrated), (False, False, state, calibrated))
+                self.assertIn('took too long', r.message)
+                self.assertEqual(drive.sent_params[-1], (97, 0))
+
+    def test_does_not_stop(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        drive.run, drive.deaf_to_stop = [2], True
+        r = self.run_it(drive, motor, timeout=0.05)
+        self.assertFalse(r.ok)
+        self.assertIn('may still be turning', r.message)
+
+    def test_drive_gone(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+        drive.run, drive.deaf_to_stop = [1, 'silent'], True
+        r = self.run_it(drive, motor, silent_limit=0.1)
+        self.assertEqual((r.ok, r.calibrated), (False, None))
+        self.assertIn('may still be turning', r.message)
+
+    def test_ctrl_c_stops_it(self):
+        bus, (drive,), (motor,) = setup(Fake111(0))
+
+        def stop(t, state):
+            if state == 2:
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_it(drive, motor, on_change=stop)
+        self.assertEqual(drive.sent_params[-1], (97, 0))
+        self.assertIsNone(drive.running)
 
 
 class Buffers(unittest.TestCase):
