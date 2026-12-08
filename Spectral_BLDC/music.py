@@ -108,7 +108,8 @@ def _vlq(data, i):
 def read_midi(path):
     """A standard MIDI file (format 0 or 1) as a list of notes (start_s, end_s, midi_note, velocity, track),
     with the tempo changes applied. Drums (channel 10) are left out."""
-    data = open(path, 'rb').read()
+    with open(path, 'rb') as f:
+        data = f.read()
     if data[:4] != b'MThd':
         raise ValueError('not a MIDI file')
     hlen = struct.unpack('>I', data[4:8])[0]
