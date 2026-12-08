@@ -256,6 +256,13 @@ class LinesEvents(unittest.TestCase):
         self.assertEqual(music.lines_events(lines, gap_ms=0),
                          [(0, 440, 200, 500), (0, 0, 0, 0), (1, 523, 200, 500), (1, 0, 0, 0)])
 
+    def test_a_note_no_longer_than_the_gap_is_left_out(self):
+        # a 5 ms note, and a 0 ms one (note on and off at the same tick): their silence would sort before their
+        # start and leave the channel sounding until its next note, or after the end
+        lines = [[(0.0, 1.0, 69), (1.0, 1.005, 72), (2.0, 3.0, 74)], [(0.5, 0.5, 60)]]
+        self.assertEqual(music.lines_events(lines),
+                         [(0, 440, 200, 990), (0, 0, 0, 1010), (0, 587, 200, 990), (0, 0, 0, 0)])
+
 
 class WavSamples(TempFiles):
     # 2000 Hz read at 1000 Hz takes every second frame, so the picked frames are the ones at even indexes

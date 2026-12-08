@@ -200,8 +200,11 @@ def lines_events(lines, current_mA=200, gap_ms=10):
     changes = []
     for ch, line in enumerate(lines):
         for start, end, note in line:
+            off = end - gap_ms / 1000
+            if off <= start:
+                continue    # too short to sound; its silence would sort before its start and leave the channel on
             changes.append((start, ch, round(midi_hz(note))))
-            changes.append((max(start, end - gap_ms / 1000), ch, 0))
+            changes.append((off, ch, 0))
     changes.sort(key=lambda c: (c[0], c[2] != 0))
     events = []
     for k, (t, ch, freq) in enumerate(changes):
