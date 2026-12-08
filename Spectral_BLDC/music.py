@@ -108,7 +108,8 @@ def _vlq(data, i):
 def read_midi(path):
     """A standard MIDI file (format 0 or 1) as a list of notes (start_s, end_s, midi_note, velocity, track),
     with the tempo changes applied. Drums (channel 10) are left out."""
-    data = open(path, 'rb').read()
+    with open(path, 'rb') as f:
+        data = f.read()
     if data[:4] != b'MThd':
         raise ValueError('not a MIDI file')
     hlen = struct.unpack('>I', data[4:8])[0]
@@ -199,8 +200,11 @@ def lines_events(lines, current_mA=200, gap_ms=10):
     changes = []
     for ch, line in enumerate(lines):
         for start, end, note in line:
+            off = end - gap_ms / 1000
+            if off <= start:
+                continue    # too short to sound; its silence would sort before its start and leave the channel on
             changes.append((start, ch, round(midi_hz(note))))
-            changes.append((max(start, end - gap_ms / 1000), ch, 0))
+            changes.append((off, ch, 0))
     changes.sort(key=lambda c: (c[0], c[2] != 0))
     events = []
     for k, (t, ch, freq) in enumerate(changes):
