@@ -263,6 +263,29 @@ class LinesEvents(unittest.TestCase):
         self.assertEqual(music.lines_events(lines),
                          [(0, 440, 200, 990), (0, 0, 0, 1010), (0, 587, 200, 990), (0, 0, 0, 0)])
 
+    def test_several_drives_stay_together(self):
+        # the song starts at 2 s; the second drive has nothing to play until 6 s
+        first, second = [[(2.0, 7.0, 69)]], [[(6.0, 7.0, 81)]]
+        self.assertEqual(music.lines_events(first, start_s=2.0), [(0, 440, 200, 4990), (0, 0, 0, 0)])
+        self.assertEqual(music.lines_events(second, start_s=2.0),
+                         [(0, 0, 0, 4000), (0, 880, 200, 990), (0, 0, 0, 0)])
+        self.assertEqual(music.lines_events(second), [(0, 880, 200, 990), (0, 0, 0, 0)])    # by itself: at once
+        self.assertEqual(music.lines_events([[], []], start_s=2.0), [])
+
+    def test_waits_longer_than_one_event_holds(self):
+        events = music.lines_events([[(100.0, 101.0, 69), (301.0, 401.0, 81)]], start_s=0.0)
+        self.assertEqual(events, [
+            (0, 0, 0, 65535), (0, 0, 0, 34465),                           # 100 s
+            (0, 440, 200, 990),
+            (0, 0, 0, 65535), (0, 0, 0, 65535), (0, 0, 0, 65535), (0, 0, 0, 3405),    # 200.01 s
+            (0, 880, 200, 65535), (0, 880, 200, 34455),                   # 99.99 s, sounding on
+            (0, 0, 0, 0),
+        ])
+
+    def test_rounding_does_not_add_up(self):
+        line = [(k * 0.1234, (k + 1) * 0.1234, 60 + k % 2) for k in range(2000)]
+        self.assertEqual(sum(e[3] for e in music.lines_events([line])), 246790)      # 2000 * 123.4 - 10
+
 
 class WavSamples(TempFiles):
     # 2000 Hz read at 1000 Hz takes every second frame, so the picked frames are the ones at even indexes

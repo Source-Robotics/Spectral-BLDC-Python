@@ -195,8 +195,12 @@ def split_voices(notes, voices):
     return lines
 
 
-def lines_events(lines, current_mA=200, gap_ms=10):
-    """Monophonic lines (one per channel, as split_voices makes) as one queue's events, in time order."""
+def lines_events(lines, current_mA=200, gap_ms=10, start_s=None):
+    """Monophonic lines (one per channel, as split_voices makes) as one queue's events, in time order.
+
+    start_s: the moment of the song (s) at which the queue starts; a first note later than that waits. By default it
+    starts with its own first note. Several drives that play one song together need the same start_s, the song's
+    first note (notes[0][0] of read_midi's notes), or a drive that comes in later starts too early."""
     changes = []
     for ch, line in enumerate(lines):
         for start, end, note in line:
@@ -206,10 +210,27 @@ def lines_events(lines, current_mA=200, gap_ms=10):
             changes.append((start, ch, round(midi_hz(note))))
             changes.append((off, ch, 0))
     changes.sort(key=lambda c: (c[0], c[2] != 0))
+    if not changes:
+        return []
+    if start_s is None:
+        start_s = changes[0][0]
     events = []
-    for k, (t, ch, freq) in enumerate(changes):
-        nxt = changes[k + 1][0] if k + 1 < len(changes) else t
-        events.append((ch, freq, int(current_mA) if freq else 0, max(0, int(round((nxt - t) * 1000)))))
+
+    def add(ch, freq, wait):
+        # a wait longer than one event holds (16 bits) is the same event again; a tone sounds on through it
+        while True:
+            ms = min(65535, max(0, wait))
+            events.append((ch, freq, int(current_mA) if freq else 0, ms))
+            wait -= ms
+            if wait <= 0:
+                return
+
+    # whole ms from the start, so that the rounding does not add up over the song
+    at = [int(round((t - start_s) * 1000)) for t, _, _ in changes]
+    if at[0] > 0:
+        add(changes[0][1], 0, at[0])
+    for k, (_, ch, freq) in enumerate(changes):
+        add(ch, freq, (at[k + 1] if k + 1 < len(changes) else at[k]) - at[k])
     return events
 
 
