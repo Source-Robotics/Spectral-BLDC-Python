@@ -84,6 +84,8 @@ loop or while another thread receives from the same bus. They are tested offline
 | `get_parameter`, `get_parameters`, `set_parameter` | read one parameter or many; write one and read it back (`True` taken, `False` clamped or refused) |
 | `read_identity`, `read_telemetry`, `errors`, `read_position`, `features`, `loop_rate` | what the drive is; temperature, voltage, current and the flags in one snapshot; the error flags; the encoder position; parameter 79 in words; the control loop rate |
 | `calibrate_motor` | calibrates the motor over CAN and follows it to the end; **the motor spins** (firmware 111) |
+| `calibrate_encoder_table` | measures the encoder's error from the back-EMF and gives the drive a table for it; **the motor turns** (firmware 112) |
+| `measure_encoder_error`, `histogram_means`, `backemf_encoder_error`, `encoder_table_from_error`, `write_encoder_table` | the steps of that, for a machine that moves the motor itself: measure, read the drive's histogram, work out the error, make the table, write it (firmware 112) |
 | `hold` | holds the shaft in position mode where it is, sending the command again so a watchdog stays fed |
 | `wait_for_state` | follows a run on the drive (encoder table, anti-cogging, offset check, capture) until it ends |
 | `read_buffer` | reads the capture, histogram, anti-cogging and encoder-table buffers, asking again for lost frames |
@@ -97,14 +99,74 @@ loop or while another thread receives from the same bus. They are tested offline
 
 | Product | Firmware | Library | Repository |
 |---|---|---|---|
-| Spectral Micro BLDC controller | 111 | 1.23 or newer (1.22 works; it has no names for 94-101) | [Spectral-Micro-BLDC-controller](https://github.com/Source-Robotics/Spectral-Micro-BLDC-controller) |
-| STEPFOC stepper controller | 111 | 1.23 or newer (1.22 works; it has no names for 94-101) | [STEPFOC-stepper-controller](https://github.com/Source-Robotics/STEPFOC-stepper-controller) |
+| Spectral Micro BLDC controller | 112 | 1.24 or newer (1.23 works; it has no names for 102-103 and no encoder table helpers) | [Spectral-Micro-BLDC-controller](https://github.com/Source-Robotics/Spectral-Micro-BLDC-controller) |
+| STEPFOC stepper controller | 112 | 1.24 or newer (1.23 works; it has no names for 102-103 and no encoder table helpers) | [STEPFOC-stepper-controller](https://github.com/Source-Robotics/STEPFOC-stepper-controller) |
 | SSG-48 adaptive electric gripper | Spectral Micro firmware | as for Spectral Micro | [SSG-48-adaptive-electric-gripper](https://github.com/Source-Robotics/SSG-48-adaptive-electric-gripper) |
 | MSG compliant AI stepper gripper | STEPFOC firmware | as for STEPFOC | [MSG-compliant-AI-stepper-gripper](https://github.com/Source-Robotics/MSG-compliant-AI-stepper-gripper) |
 
 Older firmware: the compatibility pages of the
 [Spectral Micro](https://docs.source-robotics.com/Spectral-BLDC-docs/latest/appendix/compatibility/) and
 [STEPFOC](https://docs.source-robotics.com/STEPFOC-docs/latest/appendix/compatibility/) manuals.
+
+## Firmware 112
+
+Firmware 112 takes an encoder table from a host, and adds a speed threshold that stops a motor that runs away. The
+library has names and helpers for both from 1.24.
+
+**An encoder table measured from the back-EMF.** The encoder reads the shaft angle with an error that repeats every
+turn, and the drive corrects it with a table of 128 entries. Until now only the drive could measure that table
+(`PARAM_ENCAL`). With 112 a host can write one, and this library measures it more finely: from the motor's back-EMF
+while it turns at a steady speed, once in each direction. On a 40 mm stepper on our bench the error was 3.6 degrees
+electrical rms without a table, 0.9 with the drive's own table and 0.1 to 0.2 with this one.
+
+On a free motor one call does all of it. **The motor turns at one turn a second for about a minute and a half: keep the
+shaft free, and never run it on an assembled robot or gripper.**
+
+```python
+result = helpers.calibrate_encoder_table(Motor1, on_progress=print)
+print(result.message)       # the table is in force, in RAM: 3.63 degrees electrical before, 0.17 now ...
+```
+
+The table is then in force, in RAM. The drive switched its anti-cogging off, because that was identified with the
+other table: identify it again if you use it (`Send_Cogging_Calibrate()`), then `Send_Save_config()`.
+
+A machine that cannot let the shaft turn freely moves the motor itself, at a steady speed through four or more whole
+motor turns in each direction, and uses the steps the call above is made of:
+
+```python
+def one_way():                                  # call it while the motor turns steadily one way
+    means = {}
+    for key, signal in (('ud', 'ud_applied'), ('uq', 'uq_applied'), ('iq', 'iq')):
+        Motor1.Send_Histogram('encoder', signal)
+        ...                                     # keep turning: four or more whole motor turns
+        Motor1.Send_Histogram('off')
+        means[key] = helpers.histogram_means(Motor1)      # 256 means per motor turn
+    return means
+
+# forward = one_way() at +16384 ticks/s, backward = one_way() at -16384 ticks/s
+error = helpers.backemf_encoder_error(forward, backward, speed=16384, pole_pairs=50,
+                                      resistance_ohm=1.5, inductance_h=0.003)
+table, mean = helpers.encoder_table_from_error(error.error, pole_pairs=50)
+result = helpers.write_encoder_table(Motor1, table)       # writes it, reads it back, has the drive take it
+```
+
+- A load that is the same in both directions, such as gravity, is allowed for. The two speeds have to be equal.
+- One pass leaves 5 to 10 % of the error. For a second pass measure again with the table in force and give
+  `encoder_table_from_error` the first table as `base=`.
+- The drive checks a table before it takes it: all 128 entries written, none beyond 30 degrees electrical, no more
+  than 4 degrees of the shaft from the lowest to the highest, no mean beyond 2 degrees electrical, no calibration
+  running. If it refuses, the table that was in force still is and `result.message` says why
+  (`PARAM_ENCODER_TABLE_TAKE`, 102).
+- The position the drive reports moves by a few ticks when a table is taken. The drive keeps that out of its own
+  position loop; if your controller commands positions, take a table while the motor stands.
+- `PARAM_ENCAL_USE` (53) switches the table off and on. The drive's own measurement (`PARAM_ENCAL`) replaces it.
+- The mean of the error is not for the table: it belongs to the electrical offset (`PARAM_OFFSET_CHECK`).
+
+**The speed threshold.** 0 (off) until you set it.
+
+| Parameter | What it does | Kept by `Send_Save_config()` |
+|---|---|---|
+| `PARAM_OVERSPEED` (103) | the drive stops with a speed error when the motor turns faster than this for 1 ms while the drive drives it (not while it is idle); in ticks/s, 2000 to 2,000,000. Set it above the fastest speed you use: it ends a runaway, it does not prevent one. **The motor then no longer holds:** it brakes or coasts as on any error, until `Send_Clear_Error()` | yes |
 
 ## Firmware 111
 
@@ -187,6 +249,7 @@ In [examples](https://github.com/Source-Robotics/Spectral-BLDC-Python/tree/main/
 | `capture.py` | a step response recorded on the drive, saved as CSV; **moves the motor** 1000 ticks (`--step 0` does not move it) (firmware 109) |
 | `calibration_features.py` | the encoder table and anti-cogging: what is in force and the results; with `--run` **the motor turns** for about a minute and the drive saves the results (firmware 109) |
 | `calibrate_motor.py` | calibrates the motor over CAN; with `--run` **the motor spins** for about two minutes and the drive saves the result (firmware 111) |
+| `encoder_table.py` | the encoder table: what is in force; with `--run` **the motor turns** for about a minute and a half and the drive gets a table measured from the back-EMF, with `--save` it is saved (firmware 112) |
 | `watchdog.py` | the watchdog actions and fallback, set, read back and put back; with `--trip` **the drive holds, then acts** when the script goes silent (firmware 109) |
 | `sound.py` | a tone, a chord, a ringtone and a WAV file through the motor; **the motor is energised and holds its position** while it plays (firmware 109) |
 | `Advanced/Bilateral teleop 2DOF` | bilateral teleoperation with two motors, also over UDP with a Raspberry Pi |

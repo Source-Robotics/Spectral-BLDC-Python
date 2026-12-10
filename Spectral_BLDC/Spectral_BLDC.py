@@ -198,8 +198,9 @@ class SpectralCAN:
                 18: 'setpoint runs on between commands', 19: 'anti-cogging in PD and torque modes',
                 20: 'calibration running', 21: 'encoder table running', 22: 'anti-cogging running',
                 23: 'runs after the calibration pending', 24: 'sound playing', 25: 'overcurrent error armed',
-                26: 'offset check running', 27: 'speed limit in torque and PD modes'}
-    # bits 16-17 of FEATURES are parameter 56; 18, 19 and 25-27 are firmware 111's
+                26: 'offset check running', 27: 'speed limit in torque and PD modes',
+                28: 'encoder table written by a host', 29: 'speed error threshold set'}
+    # bits 16-17 of FEATURES are parameter 56; 18, 19 and 25-27 are firmware 111's, 28 and 29 firmware 112's
     # Sound through the motor (firmware batch 22; Spectral_BLDC.music makes the events and samples). It plays while
     # the drive holds or moves (position, velocity, current or PD mode); idle or an error stops it.
     SEND_SOUND_ID = 44               # [op][channel][a u16][b u16][c u16]: see the Send_Sound_* functions
@@ -262,6 +263,26 @@ class SpectralCAN:
     PARAM_SPEED_CAP = 101            # the speed limit of torque and PD modes, ticks/s: 0 (off) or 2000 to 2000000. Beyond
                                      # it the drive takes the push away and brakes, with the gains KPV and KIV. A motor can
                                      # pass it for a moment: a help, not a safety function
+    # Firmware 112. A 111 drive does not know these numbers (get_parameter gives None).
+    PARAM_ENCODER_TABLE_TAKE = 102   # an encoder table measured outside the drive. Write the 128 entries with
+                                     # Send_Encoder_Table, read them back (BUFFER_ENCODER_STAGED), then write 1: the drive
+                                     # checks them and corrects its encoder with them from the next control loop, in any
+                                     # mode. In RAM until Save config; PARAM_ENCAL_USE switches the table off and on; 0
+                                     # forgets what was written. Read: ENCODER_TABLE_TAKE_STATES.
+                                     # helpers.write_encoder_table does all of it
+    ENCODER_TABLE_TAKE_STATES = {0: "the table in RAM, if there is one, is the drive's own",
+                                 1: 'the table in RAM was written by a host',
+                                 10: 'refused: not all 128 entries were written',
+                                 11: 'refused: an entry beyond 30 degrees electrical, or over 4 degrees of the shaft '
+                                     'peak to peak',
+                                 12: 'refused: the mean is beyond 2 degrees electrical (a mean belongs in the '
+                                     'electrical offset, parameter 61)',
+                                 13: 'refused: a calibration is running'}
+    PARAM_OVERSPEED = 103            # the speed error's threshold, ticks/s: 0 (off) or 2000 to 2000000; saved by Save
+                                     # config. While the drive drives the motor and the speed stays above it for 1 ms,
+                                     # the drive stops with a velocity error and brakes or coasts (PARAM_BRAKE_COAST)
+                                     # until the error is cleared: the motor then no longer holds. Not in idle. Set it
+                                     # above every speed you use
     SOUND_QUEUE_FREE = 31            # events the drive's queue holds
     SOUND_BUFFER = 1023              # samples the drive's buffer holds
     # The encoder table on the drive (firmware 2026-11 batch 9): one shaft turn each way open loop, a 128-entry
@@ -320,7 +341,9 @@ class SpectralCAN:
                        94: 'setpoint runs on between commands, ms', 95: 'anti-cogging in PD and torque modes (0/1)',
                        96: 'overcurrent error mA', 97: 'calibration over CAN', 98: 'offset check',
                        99: 'offset error found, 0.1 deg el', 100: 'offset error left, 0.1 deg el',
-                       101: 'speed limit in torque and PD modes ticks/s'}
+                       101: 'speed limit in torque and PD modes ticks/s',
+                       102: 'encoder table from a host (write 1: take it; reads whose table is in RAM)',
+                       103: 'speed error threshold ticks/s (0 = off)'}
     # The gripper reply's object-detection value (Gripper_mode in both firmwares)
     GRIPPER_OBJECT_DETECTION = {0: 'moving, or no contact', 1: 'stopped against an object, negative current (closing)',
                                 2: 'stopped against an object, positive current (opening)', 3: 'at position'}
@@ -328,13 +351,15 @@ class SpectralCAN:
     # Buffers (firmware 2026-11 batch 3): the capture, the histogram and the anti-cogging data
     SEND_BUFFER_READ_ID = 41         # [kind][first u16][count u16]; the drive answers with one frame per entry on 42
     RESPOND_BUFFER_DATA_ID = 42      # [kind << 13 | index (u16)][6 bytes, by kind]
-    SEND_BUFFER_WRITE_ID = 43        # the 42 layout; anti-cogging harmonics and table only
+    SEND_BUFFER_WRITE_ID = 43        # the 42 layout; the anti-cogging harmonics and table, and BUFFER_ENCODER_STAGED
     BUFFER_CAPTURE = 0               # 3 channels (i16) per sample, oldest first, up to the capture length
     BUFFER_HISTOGRAM = 1             # count (u16), sum (i32) per bin; 256 bins
     BUFFER_COGGING_HARMONICS = 2     # harmonic, a (mA), b (mA) per slot; 8 slots
     BUFFER_COGGING_TABLE = 3         # 256 values (mA) per electrical turn, 3 per frame
     BUFFER_ENCODER_TABLE = 4         # 128 values (1/16 count) per shaft turn, 3 per frame; read only (batch 9)
-    BUFFER_LENGTHS = {0: 1024, 1: 256, 2: 8, 3: 256, 4: 128}   # capture: the most a capture holds (parameter 39)
+    BUFFER_ENCODER_STAGED = 5        # the encoder table a host is writing (firmware 112): as 4, read and write; in
+                                     # force only after PARAM_ENCODER_TABLE_TAKE
+    BUFFER_LENGTHS = {0: 1024, 1: 256, 2: 8, 3: 256, 4: 128, 5: 128}   # capture: the most a capture holds (parameter 39)
     SIGNALS = {'none': 0, 'iq': 1, 'id': 2, 'iq_setpoint': 3, 'velocity': 4, 'velocity_16': 5, 'position': 6,
                'position_error': 7, 'electrical_angle': 8, 'encoder': 9, 'vbus_10mV': 10, 'sense1': 11,
                'sense2': 12, 'loop_time_us': 13, 'cogging_ff': 14, 'iq_setpoint_loop': 15, 'uq_mV': 16,
@@ -431,6 +456,7 @@ class SpectralCAN:
         self.cogging_harmonics = {}     # slot -> (harmonic, a mA, b mA)
         self.cogging_table = {}         # entry -> mA
         self.encoder_table = {}         # entry -> 1/16 count
+        self.encoder_staged = {}        # entry -> 1/16 count: what a host wrote (BUFFER_ENCODER_STAGED)
 
         # Configuration variables
         self._velocity_limit = 0
@@ -659,6 +685,10 @@ class SpectralCAN:
                         for k in range(3):
                             if index + k < self.BUFFER_LENGTHS[self.BUFFER_ENCODER_TABLE]:
                                 self.encoder_table[index + k] = v[k]
+                    elif kind == self.BUFFER_ENCODER_STAGED:
+                        for k in range(3):
+                            if index + k < self.BUFFER_LENGTHS[self.BUFFER_ENCODER_STAGED]:
+                                self.encoder_staged[index + k] = v[k]
                 else:
                     self.DLC_warrning = 1
 
@@ -1162,6 +1192,23 @@ class SpectralCAN:
             starts.append(len(values) - 3)
         for i in starts:
             self._send_buffer_frame(self.BUFFER_COGGING_TABLE, first + i, values[i:i + 3])
+
+    def Send_Encoder_Table(self, values, first=0):
+        # An encoder table from a host (firmware 112): entries in 1/16 encoder count (128 per shaft turn, entry i = how
+        # far the encoder reads ahead of the shaft at raw count 128 * i), three per frame, from entry `first`. They go to
+        # BUFFER_ENCODER_STAGED and change nothing until PARAM_ENCODER_TABLE_TAKE is written 1, which needs all 128.
+        # Every frame writes 3 entries, so at least 3 values; the last frame overlaps the one before instead of padding.
+        # helpers.write_encoder_table writes, reads back and takes.
+        values = [int(round(v)) for v in values]
+        if first < 0 or first + len(values) > 128:
+            raise ValueError("the table has 128 entries")
+        if len(values) < 3:
+            raise ValueError("write at least 3 consecutive values (each frame carries 3)")
+        starts = list(range(0, len(values) - 2, 3))
+        if starts[-1] + 3 < len(values):
+            starts.append(len(values) - 3)
+        for i in starts:
+            self._send_buffer_frame(self.BUFFER_ENCODER_STAGED, first + i, values[i:i + 3])
 
     def Send_Sound(self, op, channel=0, a=0, b=0, c=0):
         # The raw sound command (SEND_SOUND_ID): op 0 stop, 1 tone, 2 queue event, 3 play queue, 4 play samples,

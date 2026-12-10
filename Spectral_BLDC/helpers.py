@@ -26,6 +26,7 @@ Good to know:
 - Values travel in the drive's units: encoder ticks (16384 per motor turn), ticks/s, mA, mV, ms.
 """
 
+import math
 import struct
 import time
 from typing import NamedTuple, Optional
@@ -37,7 +38,8 @@ LOOP_RATES = {1: 6250, 2: 5000}  # control loop rate in Hz by product id (1 STEP
 
 # Parameters a write starts or stops something with; reading them gives a state, not the value written
 ACTION_PARAMETERS = frozenset({SpectralCAN.PARAM_CAPTURE_TRIGGER, SpectralCAN.PARAM_COGCAL, SpectralCAN.PARAM_ENCAL,
-                               SpectralCAN.PARAM_CALIBRATE, SpectralCAN.PARAM_OFFSET_CHECK})
+                               SpectralCAN.PARAM_CALIBRATE, SpectralCAN.PARAM_OFFSET_CHECK,
+                               SpectralCAN.PARAM_ENCODER_TABLE_TAKE})
 
 # The states of a run that mean "still going", by the parameter that reports them
 BUSY_STATES = {
@@ -168,8 +170,9 @@ def set_parameter(motor, number, value, check=True, timeout=0.3, others=()):
     know the number), and None with check=False. What the drive holds is in motor.parameters[number].
 
     The parameters that start something (ACTION_PARAMETERS: the capture trigger 28, the anti-cogging run 43, the
-    encoder table 52, the calibration 97, the offset check 98) read back a state, not the value written: they are
-    written and not checked; follow them with wait_for_state() or wait_capture(), and use calibrate_motor() for 97.
+    encoder table 52, the calibration 97, the offset check 98, taking a host's encoder table 102) read back a state,
+    not the value written: they are written and not checked; follow them with wait_for_state() or wait_capture(), and
+    use calibrate_motor() for 97 and write_encoder_table() for 102.
     The electrical offset (61) reads back as 0 to 360 degrees: -5 degrees counts as taken when 355 comes back.
     The float parameters (the gains and limits, motor.FLOAT_PARAMETERS) travel as their bit pattern; firmware 109 builds
     from 572a4ad (STEPFOC) / acaed1a (Spectral) accept them, older ones refuse them (False): set them there with their
@@ -513,21 +516,23 @@ def read_buffer(motor, kind, first=0, count=None, chunk=64, retries=3):
     """Entries of a buffer on the drive (firmware 109): {index: value}, oldest first.
 
     kind: motor.BUFFER_CAPTURE (value: (A, B, C)), BUFFER_HISTOGRAM ((count, sum)), BUFFER_COGGING_HARMONICS
-    ((harmonic, a mA, b mA)), BUFFER_COGGING_TABLE (mA) or BUFFER_ENCODER_TABLE (1/16 count). The drive sends one
+    ((harmonic, a mA, b mA)), BUFFER_COGGING_TABLE (mA), BUFFER_ENCODER_TABLE or BUFFER_ENCODER_STAGED (1/16 count; the
+    table in force, and the one a host is writing, firmware 112). The drive sends one
     frame per entry (the tables: one per three) as fast as the bus takes them; asking in chunks of `chunk` frames
     keeps a slow USB adapter from losing frames, and entries still missing are asked for again, up to `retries`
     times. An entry that never arrived is missing from the result.
     """
     store = {motor.BUFFER_CAPTURE: motor.capture, motor.BUFFER_HISTOGRAM: motor.histogram,
              motor.BUFFER_COGGING_HARMONICS: motor.cogging_harmonics, motor.BUFFER_COGGING_TABLE: motor.cogging_table,
-             motor.BUFFER_ENCODER_TABLE: motor.encoder_table}[kind]
+             motor.BUFFER_ENCODER_TABLE: motor.encoder_table,
+             motor.BUFFER_ENCODER_STAGED: motor.encoder_staged}[kind]
     if count is None:
         count = motor.BUFFER_LENGTHS[kind] - first
     comm = motor.communication
     flush(motor)
     store.clear()
     wanted = range(first, first + count)
-    step = 3 if kind in (motor.BUFFER_COGGING_TABLE, motor.BUFFER_ENCODER_TABLE) else 1
+    step = 3 if kind in (motor.BUFFER_COGGING_TABLE, motor.BUFFER_ENCODER_TABLE, motor.BUFFER_ENCODER_STAGED) else 1
     for _ in range(retries + 1):
         missing = [i for i in wanted if i not in store]
         if not missing:
@@ -664,6 +669,325 @@ def capture(motor, signals=('velocity', 'iq', 'electrical_angle'), divider=1, tr
     if not wait_capture(motor, timeout, while_waiting):
         return None
     return read_capture(motor, signals)
+
+
+# --- an encoder table measured from the back-EMF (firmware 112) --------------------------------------------------
+# The drive's encoder reads the shaft angle with an error that repeats every turn. The drive can measure it itself
+# (PARAM_ENCAL: one turn each way, open loop). Firmware 112 also takes a table from a host, which can measure the
+# error where the drive cannot, and more finely: from the back-EMF of the motor while it turns at a steady speed,
+# once in each direction. The drive averages Ud, Uq and Iq per 1/256 of a turn (its histogram), the two directions
+# cancel what is not the encoder's, and what is left is the angle the drive commutates with minus the rotor's.
+#
+#   on a free motor:  calibrate_encoder_table(motor)                    measures, writes, measures again; THE MOTOR TURNS
+#   in a machine that moves the motor itself:  histogram_means() for 'ud_applied', 'uq_applied' and 'iq' in each
+#       direction, then backemf_encoder_error(), encoder_table_from_error(), write_encoder_table()
+
+ENCODER_TABLE_LEN = 128          # entries per shaft turn; entry i is at raw encoder count 128 * i
+HISTOGRAM_BINS = 256             # bins per shaft turn; bin i covers raw counts 64 * i to 64 * i + 63
+
+
+class EncoderTableResult(NamedTuple):
+    """What write_encoder_table() did."""
+    ok: bool                    # True: the table is in force
+    state: Optional[int]        # parameter 102 afterwards (motor.ENCODER_TABLE_TAKE_STATES); None: no answer
+    message: str
+
+
+class EncoderError(NamedTuple):
+    """The encoder's error over one shaft turn, degrees electrical."""
+    error: list                 # 256 values: the angle the drive commutates with minus the rotor's, per 1/256 turn
+    mean: float                 # its mean: an error of the electrical offset (parameter 61), not of the table
+    rms_table: float            # rms of its harmonics 1 to 12 per turn: what a table can take away
+    rms: float                  # rms of all of it, the mean taken out (includes the motor's own back-EMF shape)
+
+
+class EncoderCalibration(NamedTuple):
+    """What calibrate_encoder_table() did."""
+    ok: bool
+    message: str
+    before: Optional[EncoderError]      # measured with no table in use
+    passes: list                        # EncoderError after each pass, measured with that pass's table in force
+    table: Optional[list]               # the 128 entries in force, 1/16 count
+
+
+def encoder_table_units(pole_pairs):
+    """Table units (1/16 encoder count of the shaft) in one degree electrical: 14.56 for 50 pole pairs."""
+    return 16.0 * TICKS_PER_TURN / 360.0 / pole_pairs
+
+
+def _harmonics(values, count):
+    """(a, b) for k = 1..count of values spread evenly over one turn (value i at the middle of part i), mean out."""
+    n = len(values)
+    mean = sum(values) / n
+    out = []
+    for k in range(1, count + 1):
+        a = b = 0.0
+        for i, v in enumerate(values):
+            t = 2.0 * math.pi * k * (i + 0.5) / n
+            a += (v - mean) * math.cos(t)
+            b += (v - mean) * math.sin(t)
+        out.append((2.0 * a / n, 2.0 * b / n))
+    return out
+
+
+def _encoder_error(error):
+    n = len(error)
+    mean = sum(error) / n
+    low = _harmonics(error, min(12, (n - 1) // 2))
+    return EncoderError(list(error), mean, math.sqrt(sum(a * a + b * b for a, b in low) / 2.0),
+                        math.sqrt(sum((v - mean) ** 2 for v in error) / n))
+
+
+def backemf_encoder_error(forward, backward, speed, pole_pairs, resistance_ohm=0.0, inductance_h=0.0):
+    """The encoder's error within one shaft turn, from the back-EMF of the turning motor. Returns an EncoderError.
+
+    forward, backward: the motor at +speed and at -speed ticks/s. Each is a dict with 'ud' and 'uq' (mV) and 'iq' (mA):
+    256 means per shaft turn of the signals 'ud_applied', 'uq_applied' and 'iq', as histogram_means() reads them from
+    the drive's histogram over 'encoder'. The speeds have to be steady and equal in size; a load that is the same in
+    both directions (gravity) is allowed for. resistance_ohm and inductance_h are the motor's (parameters 76 and 77,
+    in milliohm and microhenry there); they matter little at low current.
+
+    The error is positive where the drive's angle is ahead of the rotor's. At about one turn a second the reading
+    comes out 5 to 10 % smaller than the error is, so a table made from it leaves that much: measure again with the
+    table in force and add the rest (encoder_table_from_error with base=).
+    """
+    if not speed or pole_pairs <= 0:
+        raise ValueError("speed and pole_pairs must not be 0")
+    n = len(forward['ud'])
+    if any(len(leg[k]) != n for leg in (forward, backward) for k in ('ud', 'uq', 'iq')):
+        raise ValueError("forward and backward need 'ud', 'uq' and 'iq' of the same length")
+    we = 2.0 * math.pi * pole_pairs * abs(speed) / TICKS_PER_TURN
+    out = []
+    for i in range(n):
+        odd_ud = (forward['ud'][i] - backward['ud'][i]) * 0.5e-3
+        odd_uq = (forward['uq'][i] - backward['uq'][i]) * 0.5e-3
+        odd_iq = (forward['iq'][i] - backward['iq'][i]) * 0.5e-3
+        even_iq = (forward['iq'][i] + backward['iq'][i]) * 0.5e-3
+        out.append(math.degrees(math.atan2(odd_ud / we + inductance_h * even_iq,
+                                           (odd_uq - resistance_ohm * odd_iq) / we)))
+    return _encoder_error(out)
+
+
+def encoder_table_from_error(error, pole_pairs, harmonics=12, base=None):
+    """The 128 table entries that take an encoder error away: (table, mean).
+
+    error: degrees electrical over one shaft turn in equal parts, part i centred at (i + 0.5) / n of a turn, positive
+    where the drive's angle is ahead of the rotor's: the `error` of an EncoderError, or your own measurement (25 parts
+    or more). Its harmonics 1 to `harmonics` per turn go into the table (12 is enough for an encoder; what is above
+    is mostly the motor). Its mean does not: a mean is an error of the electrical offset (parameter 61 has to go down
+    by ten times the mean, or run PARAM_OFFSET_CHECK), and the drive refuses a table with a mean beyond 2 degrees.
+
+    base: the table that was in force while the error was measured (128 entries). The result is then base plus the
+    correction: the second pass.
+    """
+    n = len(error)
+    if harmonics < 1 or 2 * harmonics + 1 > n:
+        raise ValueError(f"{n} values carry at most {(n - 1) // 2} harmonics")
+    if base is not None and len(base) != ENCODER_TABLE_LEN:
+        raise ValueError("base has to be a table of 128 entries")
+    mean = sum(error) / n
+    h = _harmonics(error, harmonics)
+    units = encoder_table_units(pole_pairs)
+    table = []
+    for i in range(ENCODER_TABLE_LEN):
+        t = 2.0 * math.pi * i / ENCODER_TABLE_LEN
+        e = sum(a * math.cos((k + 1) * t) + b * math.sin((k + 1) * t) for k, (a, b) in enumerate(h))
+        table.append(int(round(e * units)) + (int(base[i]) if base is not None else 0))
+    shift = int(round(sum(table) / ENCODER_TABLE_LEN))       # what rounding left of a mean
+    return [v - shift for v in table], mean
+
+
+def write_encoder_table(motor, table, timeout=0.3):
+    """Give the drive an encoder table (firmware 112): write it, read it back, have the drive take it.
+
+    table: 128 entries in 1/16 encoder count, entry i = how far the encoder reads ahead of the shaft at raw count
+    128 * i (encoder_table_from_error makes one). The drive checks it and corrects its encoder with it from the next
+    control loop, in any mode. Returns an EncoderTableResult; when ok is False the table that was in force still is,
+    and the message says why (motor.ENCODER_TABLE_TAKE_STATES).
+
+    - The position the drive reports moves by the table's value at that angle, at most a few ticks. The drive keeps
+      this out of its own position loop; a host that commands positions should take a table while the motor stands.
+    - The table is in RAM: Send_Save_config() keeps it, a restart without it brings the saved one back.
+      PARAM_ENCAL_USE (53) switches it off and on. The drive's own measurement (PARAM_ENCAL) replaces it.
+    - The drive switches its anti-cogging off, because that was found with another table: identify it again
+      (PARAM_COGCAL) if you use it.
+    """
+    table = [int(round(v)) for v in table]
+    if len(table) != ENCODER_TABLE_LEN:
+        raise ValueError("an encoder table has 128 entries")
+    take = motor.PARAM_ENCODER_TABLE_TAKE
+    if get_parameter(motor, take, timeout=timeout) is None:
+        return EncoderTableResult(False, None, "no answer to parameter 102: no drive there, or its firmware is older "
+                                               "than 112")
+    motor.Send_Parameter(take, 0)                              # forget an earlier write that was not taken
+    for _ in range(2):
+        for i in range(0, ENCODER_TABLE_LEN, 33):              # 43 frames, eleven at a time
+            motor.Send_Encoder_Table(table[i:i + 33], first=i)
+            time.sleep(0.003)                                  # a slow USB adapter loses frames sent in one burst
+        back = read_buffer(motor, motor.BUFFER_ENCODER_STAGED)
+        if [back.get(i) for i in range(ENCODER_TABLE_LEN)] == table:
+            break
+    else:
+        return EncoderTableResult(False, get_parameter(motor, take, timeout=timeout),
+                                  "the table did not read back as it was sent: nothing was taken")
+    motor.Send_Parameter(take, 1)
+    state = get_parameter(motor, take, timeout=timeout)
+    if state != 1:
+        why = "no answer after the take" if state is None else \
+            motor.ENCODER_TABLE_TAKE_STATES.get(state, f"parameter 102 reads {state}")
+        return EncoderTableResult(False, state, why)
+    in_force = read_buffer(motor, motor.BUFFER_ENCODER_TABLE)
+    if [in_force.get(i) for i in range(ENCODER_TABLE_LEN)] != table:
+        return EncoderTableResult(False, state, "the table in force does not read as the one sent")
+    return EncoderTableResult(True, state, "the table is in force, in RAM: Send_Save_config() keeps it")
+
+
+def histogram_means(motor, keep_alive=None):
+    """The drive's histogram as 256 means, sum / count per bin (None for a bin with no samples), or None if it could
+    not be read. Start one with motor.Send_Histogram('encoder', signal), let the motor turn through whole turns at a
+    steady speed, stop it with motor.Send_Histogram('off'), then call this. keep_alive, if given, is called between
+    the four parts of the read: send your motion command from it, so that the motor keeps turning and a watchdog
+    stays fed (each part takes up to 0.2 s)."""
+    out = []
+    for first in range(0, HISTOGRAM_BINS, 64):
+        if keep_alive is not None:
+            keep_alive()
+        part = read_buffer(motor, motor.BUFFER_HISTOGRAM, first, 64)
+        if len(part) != 64:
+            return None
+        out.extend(part[i][1] / part[i][0] if part[i][0] else None for i in range(first, first + 64))
+    return out
+
+
+def _turn(motor, speed, seconds):
+    """Velocity mode at `speed` ticks/s for `seconds`, the command sent again every 20 ms."""
+    deadline = time.perf_counter() + seconds
+    while True:
+        motor.Send_data_pack_1(None, int(speed), 0)
+        left = deadline - time.perf_counter()
+        if left <= 0:
+            return
+        drain(motor, min(0.02, left))
+
+
+def measure_encoder_error(motor, speed=TICKS_PER_TURN, turns=4, settle=1.5, on_progress=None):
+    """Measure the encoder's error from the back-EMF. THE MOTOR TURNS: `turns` shaft turns three times over, in each
+    direction, at `speed` ticks/s (one turn a second by default; about 30 s in all), after `settle` seconds at that
+    speed. The shaft has to turn freely and endlessly: a bare motor, never an assembled robot joint or gripper.
+    Returns an EncoderError.
+
+    It measures the table that is in force (PARAM_ENCAL_USE 0: the bare encoder). Raises RuntimeError when the drive
+    does not answer, has or gets an error, or did not turn through every part of a turn; the motor is stopped and
+    idle afterwards either way. The drive needs volts to spare at this speed (it must not be near its voltage limit),
+    and a small motor on a Spectral Micro needs more speed than a stepper: its back-EMF should reach about a volt.
+    A watchdog shorter than half a second (parameter 6) has to be off.
+    """
+    if abs(speed) < 2000 or turns < 1:
+        raise ValueError("speed at least 2000 ticks/s, turns at least 1")
+    speed = abs(int(speed))
+    values = get_parameters(motor, (motor.PARAM_POLE_PAIRS, motor.PARAM_R_MOHM, motor.PARAM_L_UH))
+    pole_pairs = values.get(motor.PARAM_POLE_PAIRS)
+    if not pole_pairs:
+        raise RuntimeError("the drive does not answer, or does not give its pole pairs (parameter 78)")
+    state = errors(motor)
+    if state is None or state['error']:
+        raise RuntimeError("the drive does not answer" if state is None else
+                           "the drive has an error (or is not calibrated): clear it first")
+    legs = {}
+    try:
+        for direction in (1, -1):
+            v = direction * speed
+            _turn(motor, v, settle)
+            leg = {}
+            for key, signal in (('ud', 'ud_applied'), ('uq', 'uq_applied'), ('iq', 'iq')):
+                if on_progress is not None:
+                    on_progress(f"{'forward' if direction > 0 else 'backward'}: {signal}")
+                motor.Send_Histogram('encoder', signal)
+                _turn(motor, v, turns * TICKS_PER_TURN / speed)
+                motor.Send_Histogram('off')
+                means = histogram_means(motor, keep_alive=lambda: motor.Send_data_pack_1(None, v, 0))
+                if means is None:
+                    raise RuntimeError("the histogram could not be read")
+                if any(m is None for m in means):
+                    raise RuntimeError("the motor did not turn through every part of a turn: is the shaft free?")
+                leg[key] = means
+            legs[direction] = leg
+            _turn(motor, 0, min(0.4, settle))
+            state = errors(motor)
+            if state is None or state['error']:
+                raise RuntimeError("the drive stopped answering" if state is None else
+                                   "the drive went into an error while turning")
+    finally:
+        motor.Send_Histogram('off')
+        motor.Send_data_pack_1(None, 0, 0)
+        time.sleep(0.05)
+        motor.Send_Idle()
+    return backemf_encoder_error(legs[1], legs[-1], speed, pole_pairs,
+                                 (values.get(motor.PARAM_R_MOHM) or 0) / 1000.0,
+                                 (values.get(motor.PARAM_L_UH) or 0) / 1e6)
+
+
+def calibrate_encoder_table(motor, passes=2, speed=TICKS_PER_TURN, turns=4, harmonics=12, settle=1.5,
+                            on_progress=None):
+    """Measure the encoder's error from the back-EMF and give the drive a table for it (firmware 112). THE MOTOR TURNS
+    for about 30 s per measurement, passes + 1 times: the shaft has to turn freely and endlessly (see
+    measure_encoder_error). Returns an EncoderCalibration.
+
+    It switches the anti-cogging and the table in use off, measures, writes a table of the error's harmonics 1 to
+    `harmonics`, measures again with it in force, and with passes=2 adds what is left and measures once more. Two
+    passes are worth it: one leaves 5 to 10 % of the error. Afterwards the table is in force, in RAM: identify the
+    anti-cogging again if you use it (PARAM_COGCAL), then Send_Save_config(). If it fails before the first table was
+    taken, the table and the anti-cogging are switched on again as they were; after that, a restart brings the saved
+    ones back. The mean of the error (`before.mean`) is the electrical offset's part and is left alone:
+    PARAM_OFFSET_CHECK corrects that.
+    """
+    if passes < 1:
+        raise ValueError("passes at least 1")
+    say = on_progress if on_progress is not None else (lambda text: None)
+
+    def failed(message):
+        motor.Send_Idle()
+        if table is None:                                      # nothing was taken: as it was
+            if in_use:
+                set_parameter(motor, motor.PARAM_ENCAL_USE, 1)
+            if cogging:
+                set_parameter(motor, motor.PARAM_COGGING_MODE, cogging)
+        return EncoderCalibration(False, message, before, done, table)
+
+    before, done, table, in_use, cogging = None, [], None, 0, 0
+    if get_parameter(motor, motor.PARAM_ENCODER_TABLE_TAKE) is None:
+        return failed("no answer to parameter 102: no drive there, or its firmware is older than 112")
+    if get_parameter(motor, motor.PARAM_GRIPPER_MODE):
+        return failed("the drive is in gripper mode: the jaws would run into their stops")
+    pole_pairs = get_parameter(motor, motor.PARAM_POLE_PAIRS)
+    in_use = get_parameter(motor, motor.PARAM_ENCAL_USE)
+    cogging = get_parameter(motor, motor.PARAM_COGGING_MODE)
+    if not pole_pairs or in_use is None or cogging is None:
+        in_use = cogging = 0
+        return failed("the drive did not answer")
+    try:
+        motor.Send_Idle()
+        set_parameter(motor, motor.PARAM_COGGING_MODE, 0)
+        if set_parameter(motor, motor.PARAM_ENCAL_USE, 0) is not True:
+            return failed("the table in use could not be switched off (is a calibration running?)")
+        say("measuring without a table")
+        before = measure_encoder_error(motor, speed, turns, settle, on_progress)
+        for k in range(passes):
+            new, _ = encoder_table_from_error((done[-1] if done else before).error, pole_pairs, harmonics, base=table)
+            written = write_encoder_table(motor, new)
+            if not written.ok:
+                return failed(f"pass {k + 1}: {written.message}")
+            table = new
+            say(f"pass {k + 1}: table written, measuring with it")
+            done.append(measure_encoder_error(motor, speed, turns, settle, on_progress))
+    except RuntimeError as stopped:
+        return failed(str(stopped))
+    except KeyboardInterrupt:
+        failed("stopped")
+        raise
+    return EncoderCalibration(True, f"the table is in force, in RAM: {before.rms_table:.2f} degrees electrical before, "
+                                    f"{done[-1].rms_table:.2f} now (harmonics 1 to 12). Identify the anti-cogging again "
+                                    f"if you use it, then Send_Save_config()", before, done, table)
 
 
 # --- sound --------------------------------------------------------------------------------------------------------
