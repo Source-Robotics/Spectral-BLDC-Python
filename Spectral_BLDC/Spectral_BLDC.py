@@ -285,7 +285,8 @@ class SpectralCAN:
     PARAM_ID_FOLLOW = 104            # a d current that follows the load: mA of d current per A of |Iq setpoint|, 0
                                      # (off) to 500, on top of PARAM_ID_SETPOINT; saved by Save config. In position,
                                      # velocity, torque and PD mode and the watchdog's hold and descend; low-passed
-                                     # over 5 ms, and taken back from 85 % of the voltage limit to none at the limit
+                                     # (5 ms on a STEPFOC, 6.4 ms on a Spectral Micro), and taken back from 85 % of
+                                     # the voltage limit to none at the limit
                                      # until the error is cleared: the motor then no longer holds. Not in idle. Set it
                                      # above every speed you use
     SOUND_QUEUE_FREE = 31            # events the drive's queue holds
