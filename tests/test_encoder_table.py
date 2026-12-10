@@ -41,7 +41,7 @@ class Fake112(Fake111):
 
     def __init__(self, node, product=1):
         super().__init__(node, product)
-        self.params.update({34: 0, 35: 0, 37: 1, 53: 1, 76: 1500, 77: 3000, 78: 50, 102: 0, 103: 0})
+        self.params.update({34: 0, 35: 0, 37: 1, 53: 1, 76: 1500, 77: 3000, 78: 50, 102: 0, 103: 0, 104: 0})
         self.params[79] = 1
         self.staged = [None] * 128         # buffer 5; None: not written
         self.table = [0] * 128             # the table in force
@@ -86,6 +86,11 @@ class Fake112(Fake111):
             if value == 0 or 2000 <= value <= 2000000:
                 self.params[103] = value
                 self.params[79] = self.params[79] & ~(1 << 29) | (value != 0) << 29
+        elif number == 104:
+            self.sent_params.append((number, value))
+            if 0 <= value <= 500:
+                self.params[104] = value
+                self.params[79] = self.params[79] & ~(1 << 30) | (value != 0) << 30
         elif number == 34:
             self.sent_params.append((number, value))
             self.params[34] = value
@@ -198,12 +203,24 @@ class Frames(unittest.TestCase):
 
     def test_names(self):
         self.assertEqual((S.PARAM_ENCODER_TABLE_TAKE, S.PARAM_OVERSPEED, S.BUFFER_ENCODER_STAGED), (102, 103, 5))
+        self.assertEqual((S.PARAM_ID_FOLLOW, S.FEATURES[30]), (104, 'd current follows the load'))
         self.assertEqual(S.BUFFER_LENGTHS[S.BUFFER_ENCODER_STAGED], 128)
         self.assertEqual(sorted(S.ENCODER_TABLE_TAKE_STATES), [0, 1, 10, 11, 12, 13])
         self.assertEqual(list(S.FEATURES), sorted(S.FEATURES))
         self.assertIn(S.PARAM_ENCODER_TABLE_TAKE, helpers.ACTION_PARAMETERS)
         self.assertIn(102, S.PARAMETER_NAMES)
         self.assertIn(103, S.PARAMETER_NAMES)
+        self.assertIn(104, S.PARAMETER_NAMES)
+
+    def test_d_current_that_follows_the_load(self):
+        bus, (drive,), (motor,) = setup(Fake112(4))
+        self.assertFalse(helpers.features(motor)['d current follows the load'])
+        self.assertIs(helpers.set_parameter(motor, S.PARAM_ID_FOLLOW, 200), True)
+        self.assertTrue(helpers.features(motor)['d current follows the load'])
+        self.assertIs(helpers.set_parameter(motor, S.PARAM_ID_FOLLOW, 501), False)       # refused: 200 stays
+        self.assertEqual(helpers.get_parameter(motor, S.PARAM_ID_FOLLOW), 200)
+        self.assertIs(helpers.set_parameter(motor, S.PARAM_ID_FOLLOW, 0), True)
+        self.assertFalse(helpers.features(motor)['d current follows the load'])
 
 
 class WriteTable(unittest.TestCase):

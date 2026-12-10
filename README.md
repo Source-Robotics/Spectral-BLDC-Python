@@ -99,8 +99,8 @@ loop or while another thread receives from the same bus. They are tested offline
 
 | Product | Firmware | Library | Repository |
 |---|---|---|---|
-| Spectral Micro BLDC controller | 112 | 1.24 or newer (1.23 works; it has no names for 102-103 and no encoder table helpers) | [Spectral-Micro-BLDC-controller](https://github.com/Source-Robotics/Spectral-Micro-BLDC-controller) |
-| STEPFOC stepper controller | 112 | 1.24 or newer (1.23 works; it has no names for 102-103 and no encoder table helpers) | [STEPFOC-stepper-controller](https://github.com/Source-Robotics/STEPFOC-stepper-controller) |
+| Spectral Micro BLDC controller | 112 | 1.24 or newer (1.23 works; it has no names for 102-104 and no encoder table helpers) | [Spectral-Micro-BLDC-controller](https://github.com/Source-Robotics/Spectral-Micro-BLDC-controller) |
+| STEPFOC stepper controller | 112 | 1.24 or newer (1.23 works; it has no names for 102-104 and no encoder table helpers) | [STEPFOC-stepper-controller](https://github.com/Source-Robotics/STEPFOC-stepper-controller) |
 | SSG-48 adaptive electric gripper | Spectral Micro firmware | as for Spectral Micro | [SSG-48-adaptive-electric-gripper](https://github.com/Source-Robotics/SSG-48-adaptive-electric-gripper) |
 | MSG compliant AI stepper gripper | STEPFOC firmware | as for STEPFOC | [MSG-compliant-AI-stepper-gripper](https://github.com/Source-Robotics/MSG-compliant-AI-stepper-gripper) |
 
@@ -110,8 +110,8 @@ Older firmware: the compatibility pages of the
 
 ## Firmware 112
 
-Firmware 112 takes an encoder table from a host, and adds a speed threshold that stops a motor that runs away. The
-library has names and helpers for both from 1.24.
+Firmware 112 takes an encoder table from a host, adds a speed threshold that stops a motor that runs away, and a d
+current that grows with the load. The library has names for all three and helpers for the table from 1.24.
 
 **An encoder table measured from the back-EMF.** The encoder reads the shaft angle with an error that repeats every
 turn, and the drive corrects it with a table of 128 entries. Until now only the drive could measure that table
@@ -162,11 +162,12 @@ result = helpers.write_encoder_table(Motor1, table)       # writes it, reads it 
 - `PARAM_ENCAL_USE` (53) switches the table off and on. The drive's own measurement (`PARAM_ENCAL`) replaces it.
 - The mean of the error is not for the table: it belongs to the electrical offset (`PARAM_OFFSET_CHECK`).
 
-**The speed threshold.** 0 (off) until you set it.
+**The speed threshold and the d current.** Both 0 (off) until you set them.
 
 | Parameter | What it does | Kept by `Send_Save_config()` |
 |---|---|---|
 | `PARAM_OVERSPEED` (103) | the drive stops with a speed error when the motor turns faster than this for 1 ms while the drive drives it (not while it is idle); in ticks/s, 2000 to 2,000,000. Set it above the fastest speed you use: it ends a runaway, it does not prevent one. **The motor then no longer holds:** it brakes or coasts as on any error, until `Send_Clear_Error()` | yes |
+| `PARAM_ID_FOLLOW` (104) | a d current that grows with the load: mA of d current per A of the q current the drive asks for, 0 to 500, on top of `PARAM_ID_SETPOINT` (58). A d current makes no torque: it pulls the rotor into line with the field, as a stepper's holding current does, and can steady a motor that works at its current limit or is driven from outside against it. A fixed one heats the motor all the time; this one is there only under load (at 200, a motor at 2 A carries 0.4 A in d as well: 4 % more heat). In position, velocity, torque and PD mode; low-passed over 5 ms; taken back as the voltage nears its limit, from 85 % of the limit to none at the limit | yes |
 
 ## Firmware 111
 
