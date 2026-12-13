@@ -282,13 +282,13 @@ class SpectralCAN:
     PARAM_OVERSPEED = 103            # the speed error's threshold, ticks/s: 0 (off) or 2000 to 2000000; saved by Save
                                      # config. While the drive drives the motor and the speed stays above it for 1 ms,
                                      # the drive stops with a velocity error and brakes or coasts (PARAM_BRAKE_COAST)
+                                     # until the error is cleared: the motor then no longer holds. Not in idle. Set it
+                                     # above every speed you use
     PARAM_ID_FOLLOW = 104            # a d current that follows the load: mA of d current per A of |Iq setpoint|, 0
                                      # (off) to 500, on top of PARAM_ID_SETPOINT; saved by Save config. In position,
                                      # velocity, torque and PD mode and the watchdog's hold and descend; low-passed
                                      # (5 ms on a STEPFOC, 6.4 ms on a Spectral Micro), and taken back from 85 % of
                                      # the voltage limit to none at the limit
-                                     # until the error is cleared: the motor then no longer holds. Not in idle. Set it
-                                     # above every speed you use
     SOUND_QUEUE_FREE = 31            # events the drive's queue holds
     SOUND_BUFFER = 1023              # samples the drive's buffer holds
     # The encoder table on the drive (firmware 2026-11 batch 9): one shaft turn each way open loop, a 128-entry
