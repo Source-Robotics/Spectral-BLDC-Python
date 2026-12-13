@@ -204,6 +204,8 @@ class Frames(unittest.TestCase):
     def test_names(self):
         self.assertEqual((S.PARAM_ENCODER_TABLE_TAKE, S.PARAM_OVERSPEED, S.BUFFER_ENCODER_STAGED), (102, 103, 5))
         self.assertEqual((S.PARAM_ID_FOLLOW, S.FEATURES[30]), (104, 'd current follows the load'))
+        self.assertEqual((S.PARAM_VEL_ANTI_WINDUP, S.FEATURES[31]), (105, 'speed loop anti-windup'))
+        self.assertIn(105, S.PARAMETER_NAMES)
         self.assertEqual(S.BUFFER_LENGTHS[S.BUFFER_ENCODER_STAGED], 128)
         self.assertEqual(sorted(S.ENCODER_TABLE_TAKE_STATES), [0, 1, 10, 11, 12, 13])
         self.assertEqual(list(S.FEATURES), sorted(S.FEATURES))

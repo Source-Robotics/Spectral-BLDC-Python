@@ -162,12 +162,13 @@ result = helpers.write_encoder_table(Motor1, table)       # writes it, reads it 
 - `PARAM_ENCAL_USE` (53) switches the table off and on. The drive's own measurement (`PARAM_ENCAL`) replaces it.
 - The mean of the error is not for the table: it belongs to the electrical offset (`PARAM_OFFSET_CHECK`).
 
-**The speed threshold and the d current.** Both 0 (off) until you set them.
+**The speed threshold, the d current and the anti-windup.** All 0 (off) until you set them.
 
 | Parameter | What it does | Kept by `Send_Save_config()` |
 |---|---|---|
-| `PARAM_OVERSPEED` (103) | the drive stops with a speed error when the motor turns faster than this for 1 ms while the drive drives it (not while it is idle); in ticks/s, 2000 to 2,000,000. Set it above the fastest speed you use: it ends a runaway, it does not prevent one. **The motor then no longer holds:** it brakes or coasts as on any error, until `Send_Clear_Error()` | yes |
+| `PARAM_OVERSPEED` (103) | the drive stops with a speed error when the motor turns faster than this for 1 ms while the drive drives it (not while it is idle); in ticks/s, 2000 to 2,000,000. Set it above the fastest speed you use: it ends a runaway, it does not prevent one. **The motor then no longer holds:** it brakes or coasts as on any error (a Spectral Micro coasts), until `Send_Clear_Error()` | yes |
 | `PARAM_ID_FOLLOW` (104) | a d current that grows with the load: mA of d current per A of the q current the drive asks for, 0 to 500, on top of `PARAM_ID_SETPOINT` (58). A d current makes no torque: it pulls the rotor into line with the field, as a stepper's holding current does, and can steady a motor that works at its current limit or is driven from outside against it. A fixed one heats the motor all the time; this one is there only under load (at 200, a motor at 2 A carries 0.4 A in d as well: 4 % more heat). In position, velocity, torque and PD mode; low-passed (5 ms on a STEPFOC, 6.4 ms on a Spectral Micro); taken back as the voltage nears its limit, from 85 % of the limit to none at the limit. While it is on, the control loop takes about 3.5 µs longer (of the STEPFOC's 160) | yes |
+| `PARAM_VEL_ANTI_WINDUP` (105) | 1: the speed loop's integral stops growing while the drive is already at its current limit. Without it, a motor held off its position by a hand or a collision fills the integral up to the limit as well and gives that push back when let go: it returns past its position. Motion that never reaches the current limit is unchanged. On a bare 60 mm stepper a speed step at the current limit overshot 4.2-4.4 % instead of 5.8-7.1 %. Position and velocity mode | yes |
 
 ## Firmware 111
 

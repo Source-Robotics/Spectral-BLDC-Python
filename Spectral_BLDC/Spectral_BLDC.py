@@ -200,8 +200,8 @@ class SpectralCAN:
                 23: 'runs after the calibration pending', 24: 'sound playing', 25: 'overcurrent error armed',
                 26: 'offset check running', 27: 'speed limit in torque and PD modes',
                 28: 'encoder table written by a host', 29: 'speed error threshold set',
-                30: 'd current follows the load'}
-    # bits 16-17 of FEATURES are parameter 56; 18, 19 and 25-27 are firmware 111's, 28 to 30 firmware 112's
+                30: 'd current follows the load', 31: 'speed loop anti-windup'}
+    # bits 16-17 of FEATURES are parameter 56; 18, 19 and 25-27 are firmware 111's, 28 to 31 firmware 112's
     # Sound through the motor (firmware batch 22; Spectral_BLDC.music makes the events and samples). It plays while
     # the drive holds or moves (position, velocity, current or PD mode); idle or an error stops it.
     SEND_SOUND_ID = 44               # [op][channel][a u16][b u16][c u16]: see the Send_Sound_* functions
@@ -281,7 +281,8 @@ class SpectralCAN:
                                  13: 'refused: a calibration is running'}
     PARAM_OVERSPEED = 103            # the speed error's threshold, ticks/s: 0 (off) or 2000 to 2000000; saved by Save
                                      # config. While the drive drives the motor and the speed stays above it for 1 ms,
-                                     # the drive stops with a velocity error and brakes or coasts (PARAM_BRAKE_COAST)
+                                     # the drive stops with a velocity error and lets go (a STEPFOC brakes or coasts as
+                                     # PARAM_BRAKE_COAST says, a Spectral Micro coasts)
                                      # until the error is cleared: the motor then no longer holds. Not in idle. Set it
                                      # above every speed you use
     PARAM_ID_FOLLOW = 104            # a d current that follows the load: mA of d current per A of |Iq setpoint|, 0
@@ -289,6 +290,10 @@ class SpectralCAN:
                                      # velocity, torque and PD mode and the watchdog's hold and descend; low-passed
                                      # (5 ms on a STEPFOC, 6.4 ms on a Spectral Micro), and taken back from 85 % of
                                      # the voltage limit to none at the limit
+    PARAM_VEL_ANTI_WINDUP = 105      # the speed loop's anti-windup: 1 = its integral does not sum while the output is
+                                     # already at the current limit and the error would drive it further, so a motor
+                                     # held off its position (a hand, a collision) does not store a push it gives back
+                                     # when let go; 0 (default) as before. Saved by Save config
     SOUND_QUEUE_FREE = 31            # events the drive's queue holds
     SOUND_BUFFER = 1023              # samples the drive's buffer holds
     # The encoder table on the drive (firmware 2026-11 batch 9): one shaft turn each way open loop, a 128-entry
@@ -350,7 +355,8 @@ class SpectralCAN:
                        101: 'speed limit in torque and PD modes ticks/s',
                        102: 'encoder table from a host (write 1: take it; reads whose table is in RAM)',
                        103: 'speed error threshold ticks/s (0 = off)',
-                       104: 'd current that follows the load, mA per A of |Iq setpoint| (0 = off)'}
+                       104: 'd current that follows the load, mA per A of |Iq setpoint| (0 = off)',
+                       105: 'speed loop anti-windup (0 = off, 1 = on)'}
     # The gripper reply's object-detection value (Gripper_mode in both firmwares)
     GRIPPER_OBJECT_DETECTION = {0: 'moving, or no contact', 1: 'stopped against an object, negative current (closing)',
                                 2: 'stopped against an object, positive current (opening)', 3: 'at position'}
