@@ -292,8 +292,9 @@ class SpectralCAN:
                                      # the voltage limit to none at the limit
     PARAM_VEL_ANTI_WINDUP = 105      # the speed loop's anti-windup: 1 = its integral does not sum while the output is
                                      # already at the current limit and the error would drive it further, so a motor
-                                     # held off its position (a hand, a collision) does not store a push it gives back
-                                     # when let go; 0 (default) as before. Saved by Save config
+                                     # held off its position at the limit (a hand, a collision) goes less far past it
+                                     # when let go (what the integral gathered before the limit stays); 0 (default) as
+                                     # before. Saved by Save config
     SOUND_QUEUE_FREE = 31            # events the drive's queue holds
     SOUND_BUFFER = 1023              # samples the drive's buffer holds
     # The encoder table on the drive (firmware 2026-11 batch 9): one shaft turn each way open loop, a 128-entry
